@@ -19,6 +19,7 @@ import {
 import { api } from '../api.js';
 import { formatDateTime } from './StatusBadge.jsx';
 import { AuditPanel, ChannelsPoliciesPanel, UsersPanel } from './AdminOpsPanels.jsx';
+import { TelemetryPanel, WorkersPanel } from './EnterpriseOpsPanels.jsx';
 
 export default function AdminAlertsSmtp() {
   const [subTab, setSubTab] = useState('smtp');
@@ -224,6 +225,8 @@ export default function AdminAlertsSmtp() {
         {[
           { id: 'smtp', label: 'Correo y Políticas' },
           { id: 'channels', label: 'Canales y Reglas' },
+          { id: 'workers', label: 'Multipunto' },
+          { id: 'telemetry', label: 'Telemetría' },
           { id: 'users', label: 'Usuarios y Roles' },
           { id: 'audit', label: 'Auditoría' },
         ].map((t) => (
@@ -242,6 +245,8 @@ export default function AdminAlertsSmtp() {
       </div>
 
       {subTab === 'channels' && <ChannelsPoliciesPanel />}
+      {subTab === 'workers' && <WorkersPanel />}
+      {subTab === 'telemetry' && <TelemetryPanel />}
       {subTab === 'users' && <UsersPanel />}
       {subTab === 'audit' && <AuditPanel />}
 

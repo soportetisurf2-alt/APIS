@@ -1,5 +1,17 @@
 # CHANGELOG — API Pulse
 
+## v2.0.0 — Fase 4: Enterprise (2026-12-30)
+
+Implementación completa de los ítems P2-01 a P2-05 sobre la rama `apis-completos`, sin dependencias npm adicionales y preservando la estética minimalista sin barra lateral.
+
+### Nuevas capacidades
+- **Migración `005_phase4_enterprise`:** columnas `apis.{quorum_required, multi_point_status}` y `checks.{worker_id, location, correlation_id}`; tablas `services`, `service_dependencies`, `journeys`, `journey_steps`, `journey_runs`, `journey_step_results`, `monitor_workers` y `worker_check_results`.
+- **P2-01 (Mapa de dependencias / Service Topology):** `server/topology.js` y `ServiceTopology.jsx` con relaciones dirigidas (`hard`/`soft`/`async`), origen `declared` vs `observed`, detección de ciclos y nodos huérfanos, sin fabricar fallos en dependientes (muestra *«Posible causa por dependencia caída»*), RBAC y enlace al inspector.
+- **P2-02 (Synthetic Journeys):** `server/journeys.js` y `JourneysManager.jsx` con pasos HTTP encadenados, sustitución estrictamente declarativa `{{var}}` (sin `eval`), extracción JSON/header en memoria, redacción total de secretos/tokens en BD y logs, validación SSRF/timeout/métodos de escritura por paso y abortado de pasos dependientes.
+- **P2-03 (Monitoreo multipunto):** `server/workers.js` y `WorkersPanel` con registro de workers, token único hasheado (SHA-256 + `timingSafeEqual`), endpoints `POST /api/workers/heartbeat` y `POST /api/workers/results` idempotentes (`submission_id`), evaluación de quorum (`regional_issue` vs `global_outage`) y workers sin heartbeat marcados como estado `unknown` (nunca como caída de API).
+- **P2-04 (Importador OpenAPI y Postman):** `server/importer.js` e `ImportModal.jsx` con soporte OpenAPI 3.x / Swagger 2.0 (JSON y YAML seguro sin `eval`) y Postman Collection v2.x, bloqueo de `$ref` remotos, omisión de scripts y secretos en claro, deshabilitación por defecto de métodos de escritura, deduplicación (`skip`/`update`) y cero peticiones ejecutadas al importar.
+- **P2-05 (Correlación de eventos y telemetría):** `server/correlation.js` y `TelemetryPanel` con grupos sugeridos por ventana temporal, topología y ubicación con evidencia y limitaciones explícitas, más propagación opcional (apagada por defecto) de cabecera W3C `traceparent` en checks y journeys.
+
 ## v1.3.0 — Fase 3: Operations (2026-12-30)
 
 Implementación completa de los ítems P1-06 a P1-10 sobre la rama `apis-completos`, conservando la estética minimalista sin barra lateral.

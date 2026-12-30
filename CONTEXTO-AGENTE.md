@@ -1,6 +1,6 @@
 # API Pulse — Contexto Técnico para Agente
 
-Documento de referencia con la arquitectura, lógica de monitoreo, modelo de datos, superficie REST y reglas de seguridad de **API Pulse (`v1.3.0` — Fases 1, 2 y 3 completadas)**.
+Documento de referencia con la arquitectura, lógica de monitoreo, modelo de datos, superficie REST y reglas de seguridad de **API Pulse (`v2.0.0` — Fases 1, 2, 3 y 4 completadas)**.
 
 ---
 
@@ -38,7 +38,13 @@ Documento de referencia con la arquitectura, lógica de monitoreo, modelo de dat
 | `server/mailer.js` | Plantillas HTML/texto (`down`, `partial_recovery`, `recovery`, `test`), descifrado en memoria de `smtp_pass`, sanitización de URLs/errores/snippets y registro en `email_logs`. |
 | `server/stats.js` | KPIs, series temporales, percentiles (`avg`, `min`, `max`, `p95`, `p99`), MTTR, SLA, validación estricta de rangos, filtrado `is_public`, ocultamiento de URLs privadas y CSV BOM con neutralización de fórmulas. |
 | `server/routes/public.js` | `GET /api/public/overview`, `GET /api/stats`, `GET /api/stats/export.csv` (con `attachOptionalUser`). |
-| `server/routes/admin.js` | Router protegido por `requireAdmin`: CRUD sanitizado, fusión de secretos, archivar/restaurar/eliminar con confirmación, «Probar solicitud», check manual con rate-limit, settings cifrados, outbox, salud detallada y respaldo. |
+| `server/routes/admin.js` | Router protegido por `requireAdmin`/`requireOperator`/`requireViewer`: CRUD sanitizado, fusión de secretos, archivar/restaurar/eliminar con confirmación, «Probar solicitud», check manual con rate-limit, settings cifrados, outbox, salud detallada, respaldo y montaje de rutas Enterprise. |
+| `server/topology.js` | Grafo de dependencias dirigidas (`declared`/`observed`), detección de ciclos/huérfanos e impacto potencial upstream sin fabricar fallos. |
+| `server/journeys.js` | Motor de synthetic journeys con sustitución declarativa `{{var}}`, extracción JSON/header en memoria, redacción total de secretos y política SSRF/escritura por paso. |
+| `server/workers.js` | Registro y autenticación de workers multipunto (`apw_...`), ingesta idempotente (`submission_id`), salud de heartbeat (`stale` = `unknown`) y evaluación de quorum. |
+| `server/importer.js` | Parser seguro de OpenAPI 3.x / Swagger 2.0 (JSON/YAML) y Postman v2.x sin `$ref` remotos, sin scripts, sin secretos en claro y sin ejecución HTTP al importar. |
+| `server/correlation.js` | Correlación temporal/topológica/regional con grupos sugeridos, evidencia, limitaciones y generación opcional de W3C `traceparent`. |
+| `server/routes/enterprise.js` | Routers `createEnterpriseAdminRouter()` (`/api/admin/...`) y `createWorkerIngestRouter()` (`/api/workers/...`). |
 | `server/routes/mock.js` | Endpoints demo locales (`/payments`, `/inventory`, `/notifications`). |
 
 ### Frontend (`client/src/`)
@@ -54,6 +60,10 @@ Documento de referencia con la arquitectura, lógica de monitoreo, modelo de dat
 | `client/src/components/IncidentsCenter.jsx` | Centro operativo de incidentes con ack, asignación, causa, notas, cierre manual auditado y línea cronológica. |
 | `client/src/components/MaintenanceManager.jsx` | Gestión de ventanas de mantenimiento (`mute_alerts` / `suspend_checks`, exclusión de SLO y cancelación). |
 | `client/src/components/AdminOpsPanels.jsx` | Sub-paneles de Configuración: Canales y Reglas, Usuarios y Roles (RBAC) y Auditoría. |
+| `client/src/components/ServiceTopology.jsx` | Mapa de dependencias dirigidas (estado propio vs posible causa upstream) y vista de correlación sugerida. |
+| `client/src/components/JourneysManager.jsx` | Editor y ejecutor de synthetic journeys encadenados con historial paso a paso sanitizado. |
+| `client/src/components/ImportModal.jsx` | Modal de vista previa e importación selectiva OpenAPI / Postman con deduplicación. |
+| `client/src/components/EnterpriseOpsPanels.jsx` | Sub-paneles `WorkersPanel` (multipunto y quorum) y `TelemetryPanel` (W3C `traceparent` y ventana de correlación). |
 | `client/src/components/StatsReports.jsx` | Reportes con carga diferida, gráficas Recharts, SLA, CSV BOM e impresión/PDF. |
 | `client/src/components/AdminApis.jsx` | CRUD con secretos enmascarados (conservar/reemplazar/borrar), «Probar solicitud», aviso y autorización de métodos de escritura, `is_public`, `recovery_threshold`, archivado/restauración y eliminación confirmada por nombre. |
 | `client/src/components/AdminAlertsSmtp.jsx` | Configuración SMTP, retención, concurrencia, `ssrf_allowlist`, privacidad pública, snippets, salud del motor, botón de respaldo SQLite, cola Outbox con reintento, historial de correos y cambio de contraseña. |
@@ -92,6 +102,12 @@ Documento de referencia con la arquitectura, lógica de monitoreo, modelo de dat
   - `GET /api/admin/health`, `GET /api/admin/outbox`, `POST /api/admin/outbox/:id/retry`, `POST /api/admin/backup`
   - **Fase 2:** `GET /api/admin/apis/:id`, `GET /api/admin/apis/:id/checks`, `GET /api/admin/apis/:id/diagnostics`, `GET /api/admin/anomalies`, `GET /api/admin/events` (SSE autenticado)
   - **Fase 3 (RBAC por rol):** `GET/PATCH /api/admin/incidents`, `POST /api/admin/incidents/:id/notes`, `GET/POST/PATCH /api/admin/maintenance`, `GET/POST/PUT/DELETE /api/admin/channels`, `POST /api/admin/channels/:id/test`, `GET/POST/PATCH/DELETE /api/admin/alert-policies`, `GET/POST/PATCH /api/admin/users`, `POST /api/admin/users/:id/revoke-sessions`, `GET /api/admin/audit`
+  - **Fase 4 (Enterprise):**
+    - Topología: `GET /api/admin/topology`, `GET/POST/PATCH/DELETE /api/admin/services`, `GET/POST/PATCH/DELETE /api/admin/dependencies`
+    - Journeys: `GET/POST/PATCH/DELETE /api/admin/journeys`, `POST /api/admin/journeys/:id/run`, `GET /api/admin/journeys/:id/runs`
+    - Multipunto: `GET/POST/PATCH/DELETE /api/admin/workers`, `POST /api/admin/workers/:id/rotate-token`, `GET /api/admin/multipoint/summary`, `POST /api/workers/heartbeat`, `POST /api/workers/results` (Bearer worker token)
+    - Importador: `POST /api/admin/import/preview`, `POST /api/admin/import/commit`
+    - Correlación y telemetría: `GET /api/admin/correlations`, `GET /api/admin/telemetry`
 
 ---
 

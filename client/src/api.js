@@ -228,4 +228,41 @@ export const api = {
     });
     return request(`/api/admin/audit?${qs.toString()}`);
   },
+
+  // Fase 4: Enterprise (Topología, Journeys, Multipunto, Importador, Correlación)
+  getTopology: () => request('/api/admin/topology'),
+  createService: (payload) => request('/api/admin/services', { method: 'POST', body: payload }),
+  updateService: (id, payload) => request(`/api/admin/services/${id}`, { method: 'PATCH', body: payload }),
+  deleteService: (id) => request(`/api/admin/services/${id}`, { method: 'DELETE' }),
+  createDependency: (payload) => request('/api/admin/dependencies', { method: 'POST', body: payload }),
+  updateDependency: (id, payload) => request(`/api/admin/dependencies/${id}`, { method: 'PATCH', body: payload }),
+  deleteDependency: (id) => request(`/api/admin/dependencies/${id}`, { method: 'DELETE' }),
+
+  getJourneys: () => request('/api/admin/journeys'),
+  getJourneyDetail: (id) => request(`/api/admin/journeys/${id}`),
+  createJourney: (payload) => request('/api/admin/journeys', { method: 'POST', body: payload }),
+  updateJourney: (id, payload) => request(`/api/admin/journeys/${id}`, { method: 'PATCH', body: payload }),
+  deleteJourney: (id) => request(`/api/admin/journeys/${id}`, { method: 'DELETE' }),
+  runJourney: (id) => request(`/api/admin/journeys/${id}/run`, { method: 'POST' }),
+  getJourneyRuns: (id, limit = 15) => request(`/api/admin/journeys/${id}/runs?limit=${encodeURIComponent(limit)}`),
+
+  getWorkers: () => request('/api/admin/workers'),
+  createWorker: (payload) => request('/api/admin/workers', { method: 'POST', body: payload }),
+  updateWorker: (id, payload) => request(`/api/admin/workers/${id}`, { method: 'PATCH', body: payload }),
+  rotateWorkerToken: (id) => request(`/api/admin/workers/${id}/rotate-token`, { method: 'POST' }),
+  deleteWorker: (id) => request(`/api/admin/workers/${id}`, { method: 'DELETE' }),
+  getMultipointSummary: (apiId) =>
+    request(`/api/admin/multipoint/summary${apiId ? `?apiId=${encodeURIComponent(apiId)}` : ''}`),
+
+  previewImport: (payload) => request('/api/admin/import/preview', { method: 'POST', body: payload }),
+  commitImport: (payload) => request('/api/admin/import/commit', { method: 'POST', body: payload }),
+
+  getCorrelations: (params) => {
+    const qs = new URLSearchParams();
+    Object.entries(params || {}).forEach(([k, v]) => {
+      if (v !== undefined && v !== null && v !== '') qs.set(k, v);
+    });
+    return request(`/api/admin/correlations?${qs.toString()}`);
+  },
+  getTelemetryConfig: () => request('/api/admin/telemetry'),
 };

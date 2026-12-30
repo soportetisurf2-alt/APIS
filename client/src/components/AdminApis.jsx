@@ -6,6 +6,7 @@ import {
   Archive,
   ArchiveRestore,
   CheckCircle2,
+  FileUp,
   FlaskConical,
   Loader2,
   Pause,
@@ -19,6 +20,7 @@ import {
 } from 'lucide-react';
 import { api } from '../api.js';
 import { MethodBadge, StatusBadge, formatRelativeTime } from './StatusBadge.jsx';
+import ImportModal from './ImportModal.jsx';
 
 const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
@@ -58,6 +60,7 @@ const EMPTY_FORM = {
   interval_seconds: 60,
   failure_threshold: 2,
   recovery_threshold: 1,
+  quorum_required: 1,
   alert_emails: '',
   enabled: true,
   is_public: true,
@@ -111,6 +114,7 @@ function apiToForm(item) {
     interval_seconds: item.interval_seconds || 60,
     failure_threshold: item.failure_threshold || 2,
     recovery_threshold: item.recovery_threshold || 1,
+    quorum_required: item.quorum_required || 1,
     alert_emails: item.alert_emails || '',
     enabled: Boolean(item.enabled),
     is_public: item.is_public !== false,
@@ -169,6 +173,7 @@ function formToPayload(form, editingId = null) {
     interval_seconds: Number(form.interval_seconds) || 60,
     failure_threshold: Number(form.failure_threshold) || 2,
     recovery_threshold: Number(form.recovery_threshold) || 1,
+    quorum_required: Number(form.quorum_required) || 1,
     alert_emails: form.alert_emails.trim(),
     enabled: form.enabled,
     is_public: form.is_public,
@@ -188,6 +193,7 @@ export default function AdminApis({ userRole = 'admin', onInspectApi }) {
   const [togglingMock, setTogglingMock] = useState(false);
 
   const [modalOpen, setModalOpen] = useState(false);
+  const [importOpen, setImportOpen] = useState(false);
   const [editingId, setEditingId] = useState(null);
   const [form, setForm] = useState(EMPTY_FORM);
   const [saving, setSaving] = useState(false);
@@ -431,6 +437,15 @@ export default function AdminApis({ userRole = 'admin', onInspectApi }) {
 
           {isAdmin && (
             <>
+              <button
+                type="button"
+                onClick={() => setImportOpen(true)}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 transition hover:bg-slate-50"
+              >
+                <FileUp className="h-3.5 w-3.5" />
+                Importar
+              </button>
+
               <button
                 type="button"
                 onClick={handleToggleMock}
@@ -1214,6 +1229,20 @@ export default function AdminApis({ userRole = 'admin', onInspectApi }) {
                     className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs outline-none focus:border-indigo-500"
                   />
                 </div>
+                <div>
+                  <label htmlFor="AdminApis-field-quorum" className="mb-1 block text-xs font-semibold text-slate-700">
+                    Quorum multipunto
+                  </label>
+                  <input
+                    id="AdminApis-field-quorum"
+                    type="number"
+                    min={1}
+                    max={20}
+                    value={form.quorum_required}
+                    onChange={(e) => setForm({ ...form, quorum_required: e.target.value })}
+                    className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs outline-none focus:border-indigo-500"
+                  />
+                </div>
               </div>
 
               {/* Correos específicos y visibilidad */}
@@ -1362,6 +1391,16 @@ export default function AdminApis({ userRole = 'admin', onInspectApi }) {
             </div>
           </form>
         </Modal>
+      )}
+
+      {importOpen && (
+        <ImportModal
+          onClose={() => setImportOpen(false)}
+          onImported={(res) => {
+            showToast('success', `Importación lista: ${res.created} creadas, ${res.updated} actualizadas, ${res.skipped} omitidas.`);
+            loadData();
+          }}
+        />
       )}
     </div>
   );

@@ -9,7 +9,9 @@ import {
   Lock,
   LogOut,
   Mail,
+  Network,
   Radio,
+  Route,
   Settings,
   ShieldCheck,
 } from 'lucide-react';
@@ -20,6 +22,8 @@ const ApiInspector = lazy(() => import('./components/ApiInspector.jsx'));
 const LiveMonitor = lazy(() => import('./components/LiveMonitor.jsx'));
 const IncidentsCenter = lazy(() => import('./components/IncidentsCenter.jsx'));
 const MaintenanceManager = lazy(() => import('./components/MaintenanceManager.jsx'));
+const ServiceTopology = lazy(() => import('./components/ServiceTopology.jsx'));
+const JourneysManager = lazy(() => import('./components/JourneysManager.jsx'));
 import AdminApis from './components/AdminApis.jsx';
 import AdminAlertsSmtp from './components/AdminAlertsSmtp.jsx';
 import LoginModal from './components/LoginModal.jsx';
@@ -131,7 +135,7 @@ export default function App() {
       setAdminUser(null);
       setSelectedApiId(null);
       setActiveTab((prev) =>
-        ['admin-apis', 'admin-alerts', 'live', 'inspector', 'incidents', 'maintenance'].includes(prev) ? 'status' : prev
+        ['admin-apis', 'admin-alerts', 'live', 'inspector', 'incidents', 'maintenance', 'topology', 'journeys'].includes(prev) ? 'status' : prev
       );
     });
 
@@ -149,7 +153,7 @@ export default function App() {
     }
     setAdminUser(null);
     setSelectedApiId(null);
-    if (['admin-apis', 'admin-alerts', 'live', 'inspector', 'incidents', 'maintenance'].includes(activeTab)) {
+    if (['admin-apis', 'admin-alerts', 'live', 'inspector', 'incidents', 'maintenance', 'topology', 'journeys'].includes(activeTab)) {
       setActiveTab('status');
     }
   }
@@ -183,6 +187,8 @@ export default function App() {
           { id: 'live', label: 'En vivo', icon: Radio },
           { id: 'incidents', label: 'Incidentes', icon: AlertTriangle },
           { id: 'maintenance', label: 'Mantenimiento', icon: CalendarClock },
+          { id: 'topology', label: 'Topología', icon: Network },
+          { id: 'journeys', label: 'Journeys', icon: Route },
         ]
       : []),
     ...(canManageApis ? [{ id: 'admin-apis', label: 'Monitores', icon: Settings }] : []),
@@ -292,6 +298,12 @@ export default function App() {
           )}
           {activeTab === 'maintenance' && canViewOperations && (
             <MaintenanceManager userRole={userRole} />
+          )}
+          {activeTab === 'topology' && canViewOperations && (
+            <ServiceTopology userRole={userRole} onInspectApi={(id) => handleInspectApi(id, 'topology')} />
+          )}
+          {activeTab === 'journeys' && canViewOperations && (
+            <JourneysManager userRole={userRole} />
           )}
           {activeTab === 'inspector' && canViewOperations && selectedApiId && (
             <ApiInspector

@@ -13,6 +13,7 @@ import { evaluateLatencyAnomaly } from './anomaly.js';
 import { publishEvent } from './events.js';
 import { getActiveMaintenanceForApi, refreshMaintenanceStatuses } from './maintenance.js';
 import { deliverWebhookChannel, resolveMatchingAlertPolicies } from './notifications.js';
+import { generateTraceparent } from './correlation.js';
 
 const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 const MAX_QUEUE_SIZE = 200;
@@ -212,6 +213,7 @@ export async function executeHttpCheck(apiConfig, options = {}) {
   const localPort = options.localPort ?? getServerPort();
 
   const startedIso = new Date().toISOString();
+  let correlationId = '';
 
   // Política de métodos de escritura
   if (isWriteMethod(method) && !apiConfig.allow_write_method && !options.writeMethodConfirmed) {
@@ -228,6 +230,7 @@ export async function executeHttpCheck(apiConfig, options = {}) {
       started_at: startedIso,
       finished_at: finishedIso,
       redirect_count: 0,
+      correlation_id: correlationId,
     };
   }
 
@@ -256,6 +259,7 @@ export async function executeHttpCheck(apiConfig, options = {}) {
       started_at: startedIso,
       finished_at: finishedIso,
       redirect_count: 0,
+      correlation_id: correlationId,
     };
   }
 
@@ -269,6 +273,11 @@ export async function executeHttpCheck(apiConfig, options = {}) {
   }
 
   const startedAtPerf = performance.now();
+  if (getSetting('otel_traceparent_propagate', 'false') === 'true') {
+    const trace = generateTraceparent();
+    headers['traceparent'] = trace.traceparent;
+    correlationId = trace.traceId;
+  }
 
   try {
     const res = await executeSafeHttpRequest({
@@ -308,6 +317,7 @@ export async function executeHttpCheck(apiConfig, options = {}) {
       started_at: startedIso,
       finished_at: finishedIso,
       redirect_count: res.redirectCount,
+      correlation_id: correlationId,
     };
 
     if (!statusOk) {
@@ -383,6 +393,7 @@ export async function executeHttpCheck(apiConfig, options = {}) {
       started_at: startedIso,
       finished_at: finishedIso,
       redirect_count: 0,
+      correlation_id: correlationId,
     };
   }
 }
@@ -528,8 +539,8 @@ export async function runApiCheck(apiId, options = {}) {
           INSERT INTO checks (
             api_id, status, status_code, response_time_ms, error_message, response_snippet,
             origin, scheduled_at, started_at, finished_at, error_category, response_bytes,
-            is_demo, in_maintenance, timings_json, tls_json, http_version, redirect_count, checked_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            is_demo, in_maintenance, timings_json, tls_json, http_version, redirect_count, correlation_id, checked_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `)
         .run(
           id,
@@ -550,6 +561,7 @@ export async function runApiCheck(apiId, options = {}) {
           check.tls_json || '',
           check.http_version || '',
           Number(check.redirect_count || 0),
+          check.correlation_id || '',
           check.checked_at
         );
       check.id = Number(insertRes.lastInsertRowid);

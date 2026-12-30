@@ -579,6 +579,173 @@ const MIGRATIONS = [
       `);
     },
   },
+  {
+    version: 5,
+    name: '005_phase4_enterprise',
+    up(conn) {
+      // apis: configuración multipunto / quorum
+      addColumnIfMissing(conn, 'apis', 'quorum_required', 'INTEGER NOT NULL DEFAULT 1');
+      addColumnIfMissing(conn, 'apis', 'multi_point_status', "TEXT NOT NULL DEFAULT ''");
+
+      // checks: origen worker, ubicación y correlation_id
+      addColumnIfMissing(conn, 'checks', 'worker_id', 'INTEGER');
+      addColumnIfMissing(conn, 'checks', 'location', "TEXT NOT NULL DEFAULT 'local'");
+      addColumnIfMissing(conn, 'checks', 'correlation_id', "TEXT NOT NULL DEFAULT ''");
+
+      conn.exec(`
+        CREATE TABLE IF NOT EXISTS services (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          name TEXT NOT NULL,
+          description TEXT DEFAULT '',
+          owner TEXT DEFAULT '',
+          criticality TEXT NOT NULL DEFAULT 'medium',
+          environment TEXT NOT NULL DEFAULT 'Producción',
+          api_id INTEGER,
+          source TEXT NOT NULL DEFAULT 'declared',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY (api_id) REFERENCES apis(id) ON DELETE SET NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS service_dependencies (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          service_id INTEGER NOT NULL,
+          depends_on_service_id INTEGER NOT NULL,
+          relation_type TEXT NOT NULL DEFAULT 'hard',
+          source TEXT NOT NULL DEFAULT 'declared',
+          notes TEXT DEFAULT '',
+          created_at TEXT NOT NULL,
+          UNIQUE(service_id, depends_on_service_id),
+          CHECK(service_id != depends_on_service_id),
+          FOREIGN KEY (service_id) REFERENCES services(id) ON DELETE CASCADE,
+          FOREIGN KEY (depends_on_service_id) REFERENCES services(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_service_deps_target
+          ON service_dependencies(depends_on_service_id);
+
+        CREATE TABLE IF NOT EXISTS journeys (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          name TEXT NOT NULL,
+          description TEXT DEFAULT '',
+          environment TEXT NOT NULL DEFAULT 'Pruebas',
+          enabled INTEGER NOT NULL DEFAULT 1,
+          timeout_ms INTEGER NOT NULL DEFAULT 30000,
+          abort_on_failure INTEGER NOT NULL DEFAULT 1,
+          last_status TEXT DEFAULT 'pending',
+          last_run_at TEXT,
+          last_duration_ms INTEGER,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS journey_steps (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          journey_id INTEGER NOT NULL,
+          step_order INTEGER NOT NULL,
+          name TEXT NOT NULL,
+          url TEXT NOT NULL,
+          method TEXT NOT NULL DEFAULT 'GET',
+          allow_write_method INTEGER NOT NULL DEFAULT 0,
+          headers_json TEXT NOT NULL DEFAULT '{}',
+          body TEXT DEFAULT '',
+          expected_status_codes TEXT NOT NULL DEFAULT '2xx',
+          expected_body_contains TEXT DEFAULT '',
+          expected_json_path TEXT DEFAULT '',
+          expected_json_value TEXT DEFAULT '',
+          extract_vars_json TEXT NOT NULL DEFAULT '[]',
+          timeout_ms INTEGER NOT NULL DEFAULT 10000,
+          abort_on_failure INTEGER NOT NULL DEFAULT 1,
+          FOREIGN KEY (journey_id) REFERENCES journeys(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_journey_steps_order
+          ON journey_steps(journey_id, step_order);
+
+        CREATE TABLE IF NOT EXISTS journey_runs (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          journey_id INTEGER NOT NULL,
+          status TEXT NOT NULL,
+          trigger_source TEXT NOT NULL DEFAULT 'manual',
+          started_at TEXT NOT NULL,
+          finished_at TEXT,
+          duration_ms INTEGER,
+          passed_steps INTEGER NOT NULL DEFAULT 0,
+          total_steps INTEGER NOT NULL DEFAULT 0,
+          error_summary TEXT DEFAULT '',
+          correlation_id TEXT DEFAULT '',
+          FOREIGN KEY (journey_id) REFERENCES journeys(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_journey_runs_time
+          ON journey_runs(journey_id, started_at DESC);
+
+        CREATE TABLE IF NOT EXISTS journey_step_results (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          run_id INTEGER NOT NULL,
+          step_id INTEGER,
+          step_order INTEGER NOT NULL,
+          step_name TEXT NOT NULL,
+          status TEXT NOT NULL,
+          status_code INTEGER,
+          duration_ms INTEGER,
+          error_category TEXT DEFAULT '',
+          error_message TEXT DEFAULT '',
+          evidence_json TEXT NOT NULL DEFAULT '{}',
+          executed_at TEXT NOT NULL,
+          FOREIGN KEY (run_id) REFERENCES journey_runs(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS monitor_workers (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          name TEXT UNIQUE NOT NULL,
+          location TEXT NOT NULL,
+          region TEXT DEFAULT '',
+          token_hash TEXT NOT NULL,
+          assigned_api_ids_json TEXT NOT NULL DEFAULT '[]',
+          status TEXT NOT NULL DEFAULT 'offline',
+          enabled INTEGER NOT NULL DEFAULT 1,
+          heartbeat_interval_seconds INTEGER NOT NULL DEFAULT 30,
+          last_heartbeat_at TEXT,
+          last_metadata_json TEXT NOT NULL DEFAULT '{}',
+          alerted_offline INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS worker_check_results (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          worker_id INTEGER NOT NULL,
+          api_id INTEGER NOT NULL,
+          submission_id TEXT UNIQUE NOT NULL,
+          location TEXT NOT NULL,
+          status TEXT NOT NULL,
+          status_code INTEGER,
+          response_time_ms INTEGER,
+          error_category TEXT DEFAULT '',
+          error_message TEXT DEFAULT '',
+          checked_at TEXT NOT NULL,
+          received_at TEXT NOT NULL,
+          metadata_json TEXT NOT NULL DEFAULT '{}',
+          FOREIGN KEY (worker_id) REFERENCES monitor_workers(id) ON DELETE CASCADE,
+          FOREIGN KEY (api_id) REFERENCES apis(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_worker_results_api_time
+          ON worker_check_results(api_id, checked_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_worker_results_worker_time
+          ON worker_check_results(worker_id, checked_at DESC);
+      `);
+
+      const insertIgnore = conn.prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)');
+      const phase4Settings = {
+        otel_enabled: 'false',
+        otel_traceparent_propagate: 'false',
+        otel_service_name: 'api-pulse',
+        correlation_window_minutes: '15',
+        worker_stale_seconds: '90',
+      };
+      for (const [k, v] of Object.entries(phase4Settings)) {
+        insertIgnore.run(k, v);
+      }
+    },
+  },
 ];
 
 function runMigrations(conn) {
@@ -763,6 +930,11 @@ function seedDefaults(port) {
     anomaly_consecutive_required: '3',
     anomaly_cooldown_minutes: '30',
     stale_check_multiplier: '3',
+    otel_enabled: 'false',
+    otel_traceparent_propagate: 'false',
+    otel_service_name: 'api-pulse',
+    correlation_window_minutes: '15',
+    worker_stale_seconds: '90',
     jwt_secret: crypto.randomBytes(32).toString('hex'),
   };
   withTransaction(() => {

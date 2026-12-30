@@ -41,6 +41,8 @@ import { computeStats, percentile } from '../stats.js';
 import { sendTestEmail } from '../mailer.js';
 import { createRateLimiter } from '../rateLimit.js';
 import { isAlwaysBlockedIp, resolveAndValidateTarget, validateTargetUrl } from '../ssrf.js';
+import { createEnterpriseAdminRouter } from './enterprise.js';
+import { evaluateWorkersHealth } from '../workers.js';
 
 const ALLOWED_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD']);
 const ALLOWED_AUTH = new Set(['none', 'bearer', 'api_key', 'basic']);
@@ -320,6 +322,7 @@ function validateApiPayload(body, existingRow = null) {
       : existingRow?.slo_latency_ms ?? null;
   const ssl_warn_days = clampInt(body.ssl_warn_days ?? existingRow?.ssl_warn_days, 1, 180, 30);
   const ssl_critical_days = clampInt(body.ssl_critical_days ?? existingRow?.ssl_critical_days, 1, ssl_warn_days, Math.min(7, ssl_warn_days));
+  const quorum_required = clampInt(body.quorum_required ?? existingRow?.quorum_required, 1, 20, 1);
 
   return {
     data: {
@@ -334,6 +337,7 @@ function validateApiPayload(body, existingRow = null) {
       slo_latency_ms,
       ssl_warn_days,
       ssl_critical_days,
+      quorum_required,
       url,
       method,
       headers_json: JSON.stringify(encryptHeadersMap(mergedHeaders)),
@@ -403,6 +407,8 @@ function formatAdminApiRow(row) {
     slo_latency_ms: api.slo_latency_ms ?? null,
     ssl_warn_days: Number(api.ssl_warn_days ?? 30),
     ssl_critical_days: Number(api.ssl_critical_days ?? 7),
+    quorum_required: Number(api.quorum_required ?? 1),
+    multi_point_status: api.multi_point_status || '',
     last_tls,
     next_check_at,
     url: api.url,
@@ -482,6 +488,11 @@ function formatSettingsForResponse(s) {
     anomaly_consecutive_required: Number(s.anomaly_consecutive_required ?? 3),
     anomaly_cooldown_minutes: Number(s.anomaly_cooldown_minutes ?? 30),
     stale_check_multiplier: Number(s.stale_check_multiplier ?? 3),
+    otel_enabled: s.otel_enabled === 'true',
+    otel_traceparent_propagate: s.otel_traceparent_propagate === 'true',
+    otel_service_name: s.otel_service_name || 'api-pulse',
+    correlation_window_minutes: Number(s.correlation_window_minutes ?? 15),
+    worker_stale_seconds: Number(s.worker_stale_seconds ?? 90),
   };
 }
 
@@ -916,13 +927,13 @@ export function createAdminRouter() {
       .prepare(`
         INSERT INTO apis (
           name, description, group_name, environment, criticality, owner, tags_json,
-          slo_target_pct, slo_latency_ms, ssl_warn_days, ssl_critical_days,
+          slo_target_pct, slo_latency_ms, ssl_warn_days, ssl_critical_days, quorum_required,
           url, method, headers_json, auth_type, auth_config_json,
           body, expected_status_codes, expected_body_contains, timeout_ms, interval_seconds,
           failure_threshold, recovery_threshold, degraded_threshold_ms, alert_emails,
           enabled, is_public, is_demo, allow_write_method, current_status,
           consecutive_failures, consecutive_successes, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
       `)
       .run(
         d.name,
@@ -936,6 +947,7 @@ export function createAdminRouter() {
         d.slo_latency_ms,
         d.ssl_warn_days,
         d.ssl_critical_days,
+        d.quorum_required,
         d.url,
         d.method,
         d.headers_json,
@@ -1006,7 +1018,7 @@ export function createAdminRouter() {
         UPDATE apis
         SET name = ?, description = ?, group_name = ?, environment = ?, criticality = ?,
             owner = ?, tags_json = ?, slo_target_pct = ?, slo_latency_ms = ?,
-            ssl_warn_days = ?, ssl_critical_days = ?, url = ?, method = ?,
+            ssl_warn_days = ?, ssl_critical_days = ?, quorum_required = ?, url = ?, method = ?,
             headers_json = ?, auth_type = ?, auth_config_json = ?, body = ?,
             expected_status_codes = ?, expected_body_contains = ?, timeout_ms = ?,
             interval_seconds = ?, failure_threshold = ?, recovery_threshold = ?,
@@ -1026,6 +1038,7 @@ export function createAdminRouter() {
         d.slo_latency_ms,
         d.ssl_warn_days,
         d.ssl_critical_days,
+        d.quorum_required,
         d.url,
         d.method,
         d.headers_json,
@@ -1211,6 +1224,26 @@ export function createAdminRouter() {
         clampInt(b.anomaly_cooldown_minutes ?? existing.anomaly_cooldown_minutes, 0, 1440, 30)
       ),
       stale_check_multiplier: String(clampInt(b.stale_check_multiplier ?? existing.stale_check_multiplier, 2, 20, 3)),
+      otel_enabled:
+        b.otel_enabled !== undefined
+          ? b.otel_enabled === true || b.otel_enabled === 'true'
+            ? 'true'
+            : 'false'
+          : existing.otel_enabled || 'false',
+      otel_traceparent_propagate:
+        b.otel_traceparent_propagate !== undefined
+          ? b.otel_traceparent_propagate === true || b.otel_traceparent_propagate === 'true'
+            ? 'true'
+            : 'false'
+          : existing.otel_traceparent_propagate || 'false',
+      otel_service_name:
+        String(b.otel_service_name ?? existing.otel_service_name ?? 'api-pulse').trim().slice(0, 80) || 'api-pulse',
+      correlation_window_minutes: String(
+        clampInt(b.correlation_window_minutes ?? existing.correlation_window_minutes, 1, 180, 15)
+      ),
+      worker_stale_seconds: String(
+        clampInt(b.worker_stale_seconds ?? existing.worker_stale_seconds, 15, 3600, 90)
+      ),
     };
 
     if (b.clear_smtp_pass === true) {
@@ -1282,11 +1315,18 @@ export function createAdminRouter() {
     const openIncidents = Number(db.prepare("SELECT COUNT(*) AS c FROM incidents WHERE status = 'open'").get().c);
     const totalChecks = Number(db.prepare('SELECT COUNT(*) AS c FROM checks').get().c);
     const totalRollups = Number(db.prepare('SELECT COUNT(*) AS c FROM check_rollups').get().c);
+    const { workers } = evaluateWorkersHealth(db);
 
     res.json({
       status: monitor.dbOk && !monitor.stale ? 'healthy' : 'degraded',
       timestamp: new Date().toISOString(),
       monitor,
+      workersHealth: {
+        total: workers.length,
+        online: workers.filter((w) => w.status === 'online').length,
+        stale: workers.filter((w) => w.status === 'stale').length,
+        offline: workers.filter((w) => w.status === 'offline').length,
+      },
       database: {
         ok: monitor.dbOk,
         apis: apiCounts,
@@ -1996,6 +2036,9 @@ export function createAdminRouter() {
 
     res.json({ logs: rows, total, limit, offset });
   });
+
+  // Rutas Fase 4 — Enterprise (Topología, Journeys, Multipunto, Importador, Correlación)
+  router.use(createEnterpriseAdminRouter());
 
   return router;
 }

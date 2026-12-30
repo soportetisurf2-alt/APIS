@@ -9,6 +9,7 @@ import { getMonitorHealth } from './monitor.js';
 import { createMockRouter } from './routes/mock.js';
 import { createPublicRouter, createStatsRouter } from './routes/public.js';
 import { createAdminRouter } from './routes/admin.js';
+import { createWorkerIngestRouter } from './routes/enterprise.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -52,6 +53,7 @@ export function createApp() {
   app.use('/api/mock', createMockRouter());
   app.use('/api/public', createPublicRouter());
   app.use('/api/stats', createStatsRouter());
+  app.use('/api/workers', createWorkerIngestRouter());
   app.use('/api/admin', createAdminRouter());
 
   // Servir frontend compilado si existe
