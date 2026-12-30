@@ -135,7 +135,7 @@ export default function StatusDashboard({ onGoToStats, onOpenAdmin }) {
     );
   }
 
-  const { globalStatus, kpis, groups, apis, recentIncidents, generatedAt, smtpMode } = data;
+  const { globalStatus, kpis, groups, apis, recentIncidents, generatedAt, smtpMode, schedulerStale } = data;
 
   const bannerConfig =
     globalStatus === 'operational'
@@ -187,6 +187,12 @@ export default function StatusDashboard({ onGoToStats, onOpenAdmin }) {
     <div className="status-dashboard space-y-6">
       <div className="page-heading"><div><h1>Panel de Estado</h1><p>Disponibilidad, tiempos de respuesta e incidentes de tus APIs.</p></div><span className="refresh-note"><span />Actualización automática cada 15 s</span></div>
       {error && <div role="alert" className="rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-900">No se pudo actualizar el panel. Se muestran los últimos datos recibidos. <button type="button" className="font-semibold underline" onClick={() => fetchOverview(true)} disabled={refreshing}>Reintentar</button></div>}
+      {schedulerStale && (
+        <div role="alert" className="flex items-center gap-2 rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-900">
+          <AlertTriangle className="h-4 w-4 shrink-0" />
+          <span>El monitor automático no reporta actividad reciente. Los estados mostrados pueden estar desactualizados.</span>
+        </div>
+      )}
       {/* Banner de estado global */}
       <div className={`status-banner flex flex-col gap-4 rounded-2xl border p-5 sm:flex-row sm:items-center sm:justify-between ${bannerConfig.cls}`}>
         <div className="flex items-start gap-3.5 sm:items-center">
@@ -356,6 +362,11 @@ export default function StatusDashboard({ onGoToStats, onOpenAdmin }) {
                     <span className="rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-600">
                       {item.group_name || 'General'}
                     </span>
+                    {item.is_demo && (
+                      <span className="rounded-md bg-indigo-50 px-2 py-0.5 text-[11px] font-semibold text-indigo-700">
+                        Demo
+                      </span>
+                    )}
                     <StatusBadge status={item.enabled ? item.current_status : 'paused'} pulse />
                   </div>
                   <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-slate-500">
@@ -440,10 +451,16 @@ export default function StatusDashboard({ onGoToStats, onOpenAdmin }) {
                       className={`inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-semibold ${
                         inc.status === 'open'
                           ? 'bg-rose-100 text-rose-700'
-                          : 'bg-emerald-100 text-emerald-700'
+                          : inc.resolution_type === 'partial_degraded'
+                            ? 'bg-amber-100 text-amber-800'
+                            : 'bg-emerald-100 text-emerald-700'
                       }`}
                     >
-                      {inc.status === 'open' ? 'En curso' : 'Resuelto'}
+                      {inc.status === 'open'
+                        ? 'En curso'
+                        : inc.resolution_type === 'partial_degraded'
+                          ? 'Recup. parcial'
+                          : 'Resuelto'}
                     </span>
                     <span className="text-sm font-semibold text-slate-900">{inc.api_name}</span>
                     <span className="text-xs text-slate-400">• {inc.group_name}</span>

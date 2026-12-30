@@ -4,12 +4,27 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import bcrypt from 'bcryptjs';
+import {
+  decryptAuthConfig,
+  decryptHeadersMap,
+  decryptSecret,
+  encryptAuthConfig,
+  encryptHeadersMap,
+  encryptSecret,
+  initSecretsKey,
+  isEncrypted,
+  isSensitiveHeaderName,
+} from './crypto.js';
+import { isPrivateOrReservedIp, normalizeIp } from './ssrf.js';
+import net from 'node:net';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const DEFAULT_DB_PATH = path.resolve(__dirname, '..', 'data', 'monitor.db');
 
 let db = null;
+let activeDbPath = null;
+let activePort = 3000;
 
 export function toPlain(value) {
   if (value === null || value === undefined) return value;
@@ -32,6 +47,44 @@ export function getDb() {
   return db;
 }
 
+export function getDbPath() {
+  return activeDbPath || (process.env.DB_PATH ? path.resolve(process.env.DB_PATH) : DEFAULT_DB_PATH);
+}
+
+export function getServerPort() {
+  return activePort;
+}
+
+export function closeDb() {
+  if (db) {
+    try {
+      db.close();
+    } catch {
+      // Ignorar si ya está cerrada
+    }
+    db = null;
+  }
+  activeDbPath = null;
+}
+
+export function withTransaction(fn, mode = 'IMMEDIATE') {
+  const conn = getDb();
+  const beginSql = mode === 'DEFERRED' ? 'BEGIN' : 'BEGIN IMMEDIATE';
+  conn.exec(beginSql);
+  try {
+    const result = fn(conn);
+    conn.exec('COMMIT');
+    return result;
+  } catch (err) {
+    try {
+      conn.exec('ROLLBACK');
+    } catch {
+      // Si ya se revirtió
+    }
+    throw err;
+  }
+}
+
 export function getSetting(key, fallback = '') {
   const row = getDb().prepare('SELECT value FROM settings WHERE key = ?').get(key);
   return row ? row.value : fallback;
@@ -50,26 +103,349 @@ export function setSettings(obj) {
   const stmt = getDb().prepare(
     'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
   );
-  getDb().exec('BEGIN');
-  try {
+  withTransaction(() => {
     for (const [key, value] of Object.entries(obj)) {
       stmt.run(key, value === null || value === undefined ? '' : String(value));
     }
-    getDb().exec('COMMIT');
-  } catch (err) {
-    getDb().exec('ROLLBACK');
-    throw err;
+  });
+}
+
+function hasColumn(conn, tableName, columnName) {
+  const rows = conn.prepare(`PRAGMA table_info(${tableName})`).all();
+  return rows.some((r) => r.name === columnName);
+}
+
+function addColumnIfMissing(conn, tableName, columnName, columnDefSql) {
+  if (!hasColumn(conn, tableName, columnName)) {
+    conn.exec(`ALTER TABLE ${tableName} ADD COLUMN ${columnName} ${columnDefSql};`);
+  }
+}
+
+function detectPrivateHostsFromApis(conn) {
+  const rows = conn.prepare('SELECT url FROM apis').all();
+  const hosts = new Set();
+  for (const row of rows) {
+    const raw = String(row.url || '').trim();
+    if (!raw || raw.includes('/api/mock/')) continue;
+    try {
+      const parsed = new URL(raw);
+      const cleanHost = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+      const norm = normalizeIp(cleanHost);
+      if (net.isIP(norm) && isPrivateOrReservedIp(norm)) {
+        // Excluir metadatos siempre
+        if (norm !== '169.254.169.254' && norm !== '169.254.170.2' && norm !== 'fd00:ec2::254') {
+          hosts.add(norm);
+        }
+      } else if (cleanHost === 'localhost' || cleanHost.endsWith('.local') || cleanHost.endsWith('.internal')) {
+        hosts.add(cleanHost);
+      }
+    } catch {
+      // Ignorar URL inválida
+    }
+  }
+  return Array.from(hosts).sort();
+}
+
+const MIGRATIONS = [
+  {
+    version: 1,
+    name: '001_phase1_security_reliability',
+    up(conn) {
+      // users
+      addColumnIfMissing(conn, 'users', 'is_active', 'INTEGER NOT NULL DEFAULT 1');
+      addColumnIfMissing(conn, 'users', 'must_change_password', 'INTEGER NOT NULL DEFAULT 0');
+      addColumnIfMissing(conn, 'users', 'token_version', 'INTEGER NOT NULL DEFAULT 1');
+      addColumnIfMissing(conn, 'users', 'password_changed_at', 'TEXT');
+      addColumnIfMissing(conn, 'users', 'last_login_at', 'TEXT');
+
+      // apis
+      addColumnIfMissing(conn, 'apis', 'is_public', 'INTEGER NOT NULL DEFAULT 1');
+      addColumnIfMissing(conn, 'apis', 'is_demo', 'INTEGER NOT NULL DEFAULT 0');
+      addColumnIfMissing(conn, 'apis', 'allow_write_method', 'INTEGER NOT NULL DEFAULT 0');
+      addColumnIfMissing(conn, 'apis', 'recovery_threshold', 'INTEGER NOT NULL DEFAULT 1');
+      addColumnIfMissing(conn, 'apis', 'archived_at', 'TEXT');
+      addColumnIfMissing(conn, 'apis', 'degraded_threshold_ms', 'INTEGER');
+      addColumnIfMissing(conn, 'apis', 'consecutive_successes', 'INTEGER NOT NULL DEFAULT 0');
+      addColumnIfMissing(conn, 'apis', 'first_failure_at', 'TEXT');
+
+      // checks
+      addColumnIfMissing(conn, 'checks', 'origin', "TEXT NOT NULL DEFAULT 'scheduler'");
+      addColumnIfMissing(conn, 'checks', 'scheduled_at', 'TEXT');
+      addColumnIfMissing(conn, 'checks', 'started_at', 'TEXT');
+      addColumnIfMissing(conn, 'checks', 'finished_at', 'TEXT');
+      addColumnIfMissing(conn, 'checks', 'error_category', "TEXT NOT NULL DEFAULT 'none'");
+      addColumnIfMissing(conn, 'checks', 'response_bytes', 'INTEGER');
+      addColumnIfMissing(conn, 'checks', 'is_demo', 'INTEGER NOT NULL DEFAULT 0');
+
+      // incidents
+      addColumnIfMissing(conn, 'incidents', 'incident_type', "TEXT NOT NULL DEFAULT 'outage'");
+      addColumnIfMissing(conn, 'incidents', 'first_failure_at', 'TEXT');
+      addColumnIfMissing(conn, 'incidents', 'confirmed_at', 'TEXT');
+      addColumnIfMissing(conn, 'incidents', 'resolution_type', 'TEXT');
+
+      // Backfill timestamps de incidentes previos
+      conn.exec(`
+        UPDATE incidents SET first_failure_at = started_at WHERE first_failure_at IS NULL;
+        UPDATE incidents SET confirmed_at = started_at WHERE confirmed_at IS NULL;
+        UPDATE incidents SET resolution_type = 'full' WHERE status = 'resolved' AND resolution_type IS NULL;
+      `);
+
+      // Deduplicar posibles incidentes abiertos duplicados antes de crear índice único
+      const dupes = conn
+        .prepare(`
+          SELECT id, api_id, incident_type
+          FROM incidents
+          WHERE status = 'open'
+          ORDER BY api_id ASC, incident_type ASC, started_at DESC, id DESC
+        `)
+        .all();
+      const seenOpen = new Set();
+      const nowIso = new Date().toISOString();
+      const closeDupeStmt = conn.prepare(`
+        UPDATE incidents
+        SET status = 'resolved',
+            resolved_at = ?,
+            duration_seconds = COALESCE(duration_seconds, 1),
+            resolution_type = 'deduplicated_migration'
+        WHERE id = ?
+      `);
+      for (const row of dupes) {
+        const key = `${Number(row.api_id)}:${row.incident_type || 'outage'}`;
+        if (seenOpen.has(key)) {
+          closeDupeStmt.run(nowIso, Number(row.id));
+        } else {
+          seenOpen.add(key);
+        }
+      }
+
+      conn.exec(`
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_incidents_one_open_per_api_type
+          ON incidents(api_id, incident_type) WHERE status = 'open';
+        CREATE INDEX IF NOT EXISTS idx_apis_archived_enabled
+          ON apis(archived_at, enabled);
+        CREATE INDEX IF NOT EXISTS idx_checks_api_origin_time
+          ON checks(api_id, origin, checked_at);
+      `);
+
+      // Nuevas tablas de Fase 1
+      conn.exec(`
+        CREATE TABLE IF NOT EXISTS user_sessions (
+          id TEXT PRIMARY KEY,
+          user_id INTEGER NOT NULL,
+          token_hash TEXT NOT NULL,
+          csrf_token TEXT NOT NULL,
+          ip_address TEXT DEFAULT '',
+          user_agent TEXT DEFAULT '',
+          created_at TEXT NOT NULL,
+          expires_at TEXT NOT NULL,
+          revoked_at TEXT,
+          last_seen_at TEXT,
+          FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_sessions_user_active
+          ON user_sessions(user_id, revoked_at, expires_at);
+
+        CREATE TABLE IF NOT EXISTS notification_outbox (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          dedupe_key TEXT UNIQUE NOT NULL,
+          api_id INTEGER,
+          incident_id INTEGER,
+          event_type TEXT NOT NULL,
+          payload_json TEXT NOT NULL DEFAULT '{}',
+          status TEXT NOT NULL DEFAULT 'pending',
+          attempts INTEGER NOT NULL DEFAULT 0,
+          max_attempts INTEGER NOT NULL DEFAULT 5,
+          next_attempt_at TEXT NOT NULL,
+          last_error TEXT DEFAULT '',
+          email_log_id INTEGER,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          sent_at TEXT,
+          FOREIGN KEY (api_id) REFERENCES apis(id) ON DELETE CASCADE,
+          FOREIGN KEY (incident_id) REFERENCES incidents(id) ON DELETE SET NULL,
+          FOREIGN KEY (email_log_id) REFERENCES email_logs(id) ON DELETE SET NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_outbox_status_next
+          ON notification_outbox(status, next_attempt_at);
+        CREATE INDEX IF NOT EXISTS idx_outbox_incident
+          ON notification_outbox(incident_id, event_type);
+
+        CREATE TABLE IF NOT EXISTS check_rollups (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          api_id INTEGER NOT NULL,
+          bucket_start TEXT NOT NULL,
+          is_demo INTEGER NOT NULL DEFAULT 0,
+          total_checks INTEGER NOT NULL DEFAULT 0,
+          up_checks INTEGER NOT NULL DEFAULT 0,
+          degraded_checks INTEGER NOT NULL DEFAULT 0,
+          down_checks INTEGER NOT NULL DEFAULT 0,
+          latency_count INTEGER NOT NULL DEFAULT 0,
+          latency_sum INTEGER NOT NULL DEFAULT 0,
+          latency_min INTEGER,
+          latency_max INTEGER,
+          latency_hist_json TEXT NOT NULL DEFAULT '{}',
+          UNIQUE(api_id, bucket_start, is_demo),
+          FOREIGN KEY (api_id) REFERENCES apis(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_rollups_api_bucket
+          ON check_rollups(api_id, bucket_start);
+      `);
+
+      // Marcar APIs mock existentes como demo con permiso de escritura (solo demos locales)
+      conn.exec(`
+        UPDATE apis
+        SET is_demo = 1, allow_write_method = 1
+        WHERE url LIKE '%/api/mock/%';
+      `);
+
+      // Nuevos settings con INSERT OR IGNORE
+      const insertIgnore = conn.prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)');
+      const newSettings = {
+        retention_days: '90',
+        max_concurrent_checks: '5',
+        max_response_bytes: '1048576',
+        capture_response_snippets: 'false',
+        public_hide_private_urls: 'true',
+        timezone: 'America/Mexico_City',
+      };
+      for (const [k, v] of Object.entries(newSettings)) {
+        insertIgnore.run(k, v);
+      }
+
+      // Auto-detectar hosts privados existentes para no romper monitoreo v1.0 (ej. 172.16.2.20)
+      const hasAllowlist = conn.prepare('SELECT 1 FROM settings WHERE key = ?').get('ssrf_allowlist');
+      if (!hasAllowlist) {
+        const detectedHosts = detectPrivateHostsFromApis(conn);
+        insertIgnore.run('ssrf_allowlist', detectedHosts.join(','));
+      }
+
+      // Si ya había datos en la BD antes de migrar, marcar demo_seeded=true para nunca regenerar demos
+      const hasApis = Number(conn.prepare('SELECT COUNT(*) AS cnt FROM apis').get().cnt) > 0;
+      const hasChecks = Number(conn.prepare('SELECT COUNT(*) AS cnt FROM checks').get().cnt) > 0;
+      const hasIncidents = Number(conn.prepare('SELECT COUNT(*) AS cnt FROM incidents').get().cnt) > 0;
+      if (hasApis || hasChecks || hasIncidents) {
+        insertIgnore.run('demo_seeded', 'true');
+      }
+    },
+  },
+  {
+    version: 2,
+    name: '002_encrypt_existing_secrets',
+    up(conn) {
+      // 1. Cifrar smtp_pass si existe en claro
+      const smtpRow = conn.prepare("SELECT value FROM settings WHERE key = 'smtp_pass'").get();
+      if (smtpRow && smtpRow.value && !isEncrypted(smtpRow.value)) {
+        const plain = String(smtpRow.value);
+        const encrypted = encryptSecret(plain);
+        if (decryptSecret(encrypted) !== plain) {
+          throw new Error('Verificación de cifrado fallida para smtp_pass.');
+        }
+        conn.prepare("UPDATE settings SET value = ? WHERE key = 'smtp_pass'").run(encrypted);
+      }
+
+      // 2. Cifrar auth_config_json y headers sensibles en apis
+      const apiRows = conn.prepare('SELECT id, auth_config_json, headers_json FROM apis').all();
+      const updateApi = conn.prepare('UPDATE apis SET auth_config_json = ?, headers_json = ? WHERE id = ?');
+
+      for (const row of apiRows) {
+        const id = Number(row.id);
+        let nextAuth = row.auth_config_json || '{}';
+        if (nextAuth && nextAuth !== '{}' && !isEncrypted(nextAuth)) {
+          let parsedAuth;
+          try {
+            parsedAuth = JSON.parse(nextAuth);
+          } catch {
+            parsedAuth = {};
+          }
+          if (parsedAuth && typeof parsedAuth === 'object' && Object.keys(parsedAuth).length > 0) {
+            const encryptedAuth = encryptAuthConfig(parsedAuth);
+            const verifiedAuth = decryptAuthConfig(encryptedAuth);
+            if (JSON.stringify(verifiedAuth) !== JSON.stringify(parsedAuth)) {
+              throw new Error(`Verificación de cifrado fallida para auth_config de API #${id}.`);
+            }
+            nextAuth = encryptedAuth;
+          }
+        }
+
+        let nextHeadersRaw = row.headers_json || '{}';
+        try {
+          const parsedHeaders = JSON.parse(nextHeadersRaw || '{}');
+          if (parsedHeaders && typeof parsedHeaders === 'object' && !Array.isArray(parsedHeaders)) {
+            const hasPlainSensitive = Object.entries(parsedHeaders).some(
+              ([k, v]) => isSensitiveHeaderName(k) && v && !isEncrypted(String(v))
+            );
+            if (hasPlainSensitive) {
+              const encryptedMap = encryptHeadersMap(parsedHeaders);
+              const verifiedMap = decryptHeadersMap(encryptedMap);
+              if (JSON.stringify(verifiedMap) !== JSON.stringify(parsedHeaders)) {
+                throw new Error(`Verificación de cifrado fallida para headers sensibles de API #${id}.`);
+              }
+              nextHeadersRaw = JSON.stringify(encryptedMap);
+            }
+          }
+        } catch (err) {
+          if (err.message.includes('Verificación de cifrado fallida')) throw err;
+        }
+
+        if (nextAuth !== row.auth_config_json || nextHeadersRaw !== row.headers_json) {
+          updateApi.run(nextAuth, nextHeadersRaw, id);
+        }
+      }
+    },
+  },
+];
+
+function runMigrations(conn) {
+  conn.exec(`
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+      version INTEGER PRIMARY KEY,
+      name TEXT NOT NULL,
+      applied_at TEXT NOT NULL
+    );
+  `);
+
+  const appliedRows = conn.prepare('SELECT version FROM schema_migrations').all();
+  const applied = new Set(appliedRows.map((r) => Number(r.version)));
+
+  for (const migration of MIGRATIONS) {
+    if (applied.has(migration.version)) continue;
+    withTransaction((tx) => {
+      migration.up(tx);
+      tx.prepare(
+        'INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)'
+      ).run(migration.version, migration.name, new Date().toISOString());
+    });
+  }
+
+  // Verificar integridad referencial y estructura
+  const fkErrors = conn.prepare('PRAGMA foreign_key_check').all();
+  if (fkErrors.length > 0) {
+    throw new Error(`Verificación de claves foráneas fallida tras migrar (${fkErrors.length} error(es)).`);
+  }
+  const quickCheck = conn.prepare('PRAGMA quick_check').all();
+  if (!quickCheck.every((r) => String(r.quick_check) === 'ok')) {
+    throw new Error('Verificación quick_check de SQLite fallida tras migrar.');
   }
 }
 
 export function initDb(port = 3000) {
+  activePort = Number(port) || 3000;
   const dbPath = process.env.DB_PATH ? path.resolve(process.env.DB_PATH) : DEFAULT_DB_PATH;
   fs.mkdirSync(path.dirname(dbPath), { recursive: true });
 
+  initSecretsKey(dbPath);
+
+  if (db) {
+    closeDb();
+  }
+
   db = new DatabaseSync(dbPath);
+  activeDbPath = dbPath;
   db.exec('PRAGMA journal_mode = WAL;');
   db.exec('PRAGMA foreign_keys = ON;');
+  db.exec('PRAGMA busy_timeout = 5000;');
 
+  // Esquema base v1.0 (idempotente)
   db.exec(`
     CREATE TABLE IF NOT EXISTS users (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -161,7 +537,8 @@ export function initDb(port = 3000) {
     );
   `);
 
-  seedDefaults(port);
+  runMigrations(db);
+  seedDefaults(activePort);
   return db;
 }
 
@@ -169,51 +546,78 @@ function seedDefaults(port) {
   const now = new Date();
   const nowIso = now.toISOString();
 
-  // 1. Default settings
-  const settingsCount = Number(db.prepare('SELECT COUNT(*) AS cnt FROM settings').get().cnt);
-  if (settingsCount === 0) {
-    const defaults = {
-      smtp_mode: 'test',
-      smtp_host: '',
-      smtp_port: '587',
-      smtp_secure: 'false',
-      smtp_user: '',
-      smtp_pass: '',
-      smtp_from_name: 'API Pulse Monitor',
-      smtp_from_email: 'alertas@apipulse.local',
-      default_alert_emails: 'equipo@empresa.com',
-      notify_on_recovery: 'true',
-      alert_cooldown_minutes: '15',
-      portal_title: 'API Pulse',
-      degraded_threshold_ms: '1500',
-      jwt_secret: crypto.randomBytes(32).toString('hex'),
-    };
-    setSettings(defaults);
-  } else if (!getSetting('jwt_secret')) {
+  // 1. Default settings (solo añadir claves faltantes con INSERT OR IGNORE)
+  const insertIgnore = db.prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)');
+  const defaults = {
+    smtp_mode: 'test',
+    smtp_host: '',
+    smtp_port: '587',
+    smtp_secure: 'false',
+    smtp_user: '',
+    smtp_pass: '',
+    smtp_from_name: 'API Pulse Monitor',
+    smtp_from_email: 'alertas@apipulse.local',
+    default_alert_emails: 'equipo@empresa.com',
+    notify_on_recovery: 'true',
+    alert_cooldown_minutes: '15',
+    portal_title: 'API Pulse',
+    degraded_threshold_ms: '1500',
+    retention_days: '90',
+    max_concurrent_checks: '5',
+    max_response_bytes: '1048576',
+    capture_response_snippets: 'false',
+    public_hide_private_urls: 'true',
+    timezone: 'America/Mexico_City',
+    ssrf_allowlist: '',
+    jwt_secret: crypto.randomBytes(32).toString('hex'),
+  };
+  withTransaction(() => {
+    for (const [k, v] of Object.entries(defaults)) {
+      insertIgnore.run(k, v);
+    }
+  });
+  if (!getSetting('jwt_secret')) {
     setSettings({ jwt_secret: crypto.randomBytes(32).toString('hex') });
   }
 
-  // 2. Default admin user
+  // 2. Bootstrap seguro del usuario administrador inicial
   const usersCount = Number(db.prepare('SELECT COUNT(*) AS cnt FROM users').get().cnt);
   if (usersCount === 0) {
     const adminEmail = (process.env.ADMIN_EMAIL || 'admin@apipulse.local').trim().toLowerCase();
-    const adminPass = process.env.ADMIN_PASSWORD || 'Admin123!';
+    const envPass = process.env.ADMIN_PASSWORD ? String(process.env.ADMIN_PASSWORD) : '';
+    const isTemporary = !envPass;
+    const adminPass = envPass || crypto.randomBytes(12).toString('base64url');
     const hash = bcrypt.hashSync(adminPass, 10);
-    db.prepare(
-      'INSERT INTO users (email, name, password_hash, role, created_at) VALUES (?, ?, ?, ?, ?)'
-    ).run(adminEmail, 'Administrador', hash, 'admin', nowIso);
+
+    db.prepare(`
+      INSERT INTO users (email, name, password_hash, role, is_active, must_change_password, token_version, created_at)
+      VALUES (?, ?, ?, 'admin', 1, ?, 1, ?)
+    `).run(adminEmail, 'Administrador', hash, isTemporary ? 1 : 0, nowIso);
+
+    if (isTemporary) {
+      console.warn('====================================================================');
+      console.warn('[Seguridad] Se creó un administrador inicial con contraseña temporal:');
+      console.warn(`  Correo:     ${adminEmail}`);
+      console.warn(`  Contraseña: ${adminPass}`);
+      console.warn('  Deberás cambiar esta contraseña al iniciar sesión por primera vez.');
+      console.warn('====================================================================');
+    }
   }
 
-  // 3. Demo APIs and 7-day realistic historical checks
+  // 3. Demo APIs únicamente en inicialización explícita (nunca regenerar tras borrar/archivar)
+  const demoSeeded = getSetting('demo_seeded', '') === 'true';
+  const seedDemoAllowed = String(process.env.SEED_DEMO || 'true').toLowerCase() !== 'false';
   const apisCount = Number(db.prepare('SELECT COUNT(*) AS cnt FROM apis').get().cnt);
-  if (apisCount === 0) {
+
+  if (!demoSeeded && seedDemoAllowed && apisCount === 0) {
     const insertApi = db.prepare(`
       INSERT INTO apis (
         name, description, group_name, url, method, headers_json, auth_type, auth_config_json,
         body, expected_status_codes, expected_body_contains, timeout_ms, interval_seconds,
-        failure_threshold, alert_emails, enabled, current_status, consecutive_failures,
+        failure_threshold, recovery_threshold, alert_emails, enabled, is_public, is_demo,
+        allow_write_method, current_status, consecutive_failures, consecutive_successes,
         last_checked_at, last_status_code, last_response_time_ms, last_error, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 1, 1, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)
     `);
 
     const demoApis = [
@@ -229,6 +633,7 @@ function seedDefaults(port) {
         expected_body_contains: 'json:status=ok',
         interval_seconds: 30,
         failure_threshold: 2,
+        allow_write_method: 0,
         baseLatency: 45,
         jitter: 25,
       },
@@ -244,6 +649,7 @@ function seedDefaults(port) {
         expected_body_contains: '',
         interval_seconds: 45,
         failure_threshold: 2,
+        allow_write_method: 0,
         baseLatency: 170,
         jitter: 65,
       },
@@ -259,19 +665,25 @@ function seedDefaults(port) {
         expected_body_contains: '',
         interval_seconds: 30,
         failure_threshold: 1,
+        allow_write_method: 1,
         baseLatency: 85,
         jitter: 40,
       },
     ];
 
     const insertCheck = db.prepare(`
-      INSERT INTO checks (api_id, status, status_code, response_time_ms, error_message, response_snippet, checked_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO checks (
+        api_id, status, status_code, response_time_ms, error_message, response_snippet,
+        origin, error_category, is_demo, checked_at
+      ) VALUES (?, ?, ?, ?, ?, ?, 'demo', ?, 1, ?)
     `);
 
     const insertIncident = db.prepare(`
-      INSERT INTO incidents (api_id, status, started_at, resolved_at, duration_seconds, failure_reason, last_status_code, alert_sent, recovery_sent)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO incidents (
+        api_id, incident_type, status, started_at, first_failure_at, confirmed_at,
+        resolved_at, duration_seconds, failure_reason, last_status_code, alert_sent,
+        recovery_sent, resolution_type
+      ) VALUES (?, 'outage', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'full')
     `);
 
     const updateApiLast = db.prepare(`
@@ -280,12 +692,11 @@ function seedDefaults(port) {
       WHERE id = ?
     `);
 
-    const totalPoints = 72; // ~7 días con muestras espaciadas cada ~2.3h
+    const totalPoints = 72;
     const spanMs = 7 * 24 * 60 * 60 * 1000;
     const stepMs = Math.floor(spanMs / totalPoints);
 
-    db.exec('BEGIN');
-    try {
+    withTransaction(() => {
       demoApis.forEach((item, apiIdx) => {
         const res = insertApi.run(
           item.name,
@@ -304,6 +715,7 @@ function seedDefaults(port) {
           item.failure_threshold,
           '',
           1,
+          item.allow_write_method,
           'up',
           0,
           nowIso,
@@ -330,36 +742,36 @@ function seedDefaults(port) {
             Math.round(item.baseLatency + Math.sin(i * 0.65 + apiIdx) * item.jitter + ((i * 17) % 19) - 9)
           );
           let errMsg = '';
-          let snippet = '{"status":"ok"}';
+          let errCategory = 'none';
+          let snippet = '';
 
-          // Dos incidentes históricos resueltos para enriquecer gráficas y reportes
           if (apiIdx === 1 && i >= 22 && i <= 23) {
             status = 'down';
             code = 503;
             latency = 420;
             errMsg = 'Código HTTP 503 no coincide con lo esperado (200)';
-            snippet = '{"error":"Service temporarily unavailable"}';
+            errCategory = 'http_status';
           } else if (apiIdx === 1 && i === 24) {
             status = 'degraded';
             code = 200;
             latency = 1780;
             errMsg = 'Latencia elevada (1780 ms)';
-            snippet = '{"status":"ok","items":142}';
+            errCategory = 'none';
           } else if (apiIdx === 2 && i >= 51 && i <= 52) {
             status = 'down';
             code = 504;
             latency = 3100;
             errMsg = 'Código HTTP 504 no coincide con lo esperado (200,201)';
-            snippet = '{"error":"Gateway timeout"}';
+            errCategory = 'http_status';
           } else if (apiIdx === 0 && i === 39) {
             status = 'degraded';
             code = 200;
             latency = 1610;
             errMsg = 'Latencia elevada (1610 ms)';
-            snippet = '{"status":"ok","service":"payments"}';
+            errCategory = 'none';
           }
 
-          insertCheck.run(apiId, status, code, latency, errMsg, snippet, tsIso);
+          insertCheck.run(apiId, status, code, latency, errMsg, snippet, errCategory, tsIso);
           lastStatus = status;
           lastCode = code;
           lastTime = latency;
@@ -374,6 +786,8 @@ function seedDefaults(port) {
           insertIncident.run(
             apiId,
             'resolved',
+            startedAt.toISOString(),
+            startedAt.toISOString(),
             startedAt.toISOString(),
             resolvedAt.toISOString(),
             Math.round((resolvedAt.getTime() - startedAt.getTime()) / 1000),
@@ -391,6 +805,8 @@ function seedDefaults(port) {
             apiId,
             'resolved',
             startedAt.toISOString(),
+            startedAt.toISOString(),
+            startedAt.toISOString(),
             resolvedAt.toISOString(),
             Math.round((resolvedAt.getTime() - startedAt.getTime()) / 1000),
             'Código HTTP 504 no coincide con lo esperado (200,201)',
@@ -401,7 +817,6 @@ function seedDefaults(port) {
         }
       });
 
-      // Log de ejemplo en historial de correos
       db.prepare(`
         INSERT INTO email_logs (api_id, incident_id, event_type, recipients, subject, status, preview_url, body_html, error_message, sent_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -426,10 +841,10 @@ function seedDefaults(port) {
         nowIso
       );
 
-      db.exec('COMMIT');
-    } catch (err) {
-      db.exec('ROLLBACK');
-      throw err;
-    }
+      db.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(
+        'demo_seeded',
+        'true'
+      );
+    });
   }
 }

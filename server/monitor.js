@@ -1,18 +1,85 @@
-import { getDb, getSetting, toPlain } from './db.js';
+import { getDb, getServerPort, getSetting, toPlain, withTransaction } from './db.js';
+import {
+  collectApiSecrets,
+  decryptAuthConfig,
+  decryptHeadersMap,
+  isSensitiveHeaderName,
+  redactSecretsInText,
+  SecretsDecryptionError,
+} from './crypto.js';
+import { executeSafeHttpRequest, SsrfPolicyError } from './ssrf.js';
 import { sendAlertEmail } from './mailer.js';
 
-const inFlight = new Set();
-let loopTimer = null;
-let lastPruneAt = 0;
+const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+const MAX_QUEUE_SIZE = 200;
+const OUTBOX_BACKOFF_SECONDS = [30, 120, 300, 900, 1800];
+const LATENCY_BUCKETS = [
+  { max: 50, key: '0-50' },
+  { max: 100, key: '50-100' },
+  { max: 250, key: '100-250' },
+  { max: 500, key: '250-500' },
+  { max: 1000, key: '500-1000' },
+  { max: 2000, key: '1000-2000' },
+  { max: 5000, key: '2000-5000' },
+  { max: Infinity, key: '5000+' },
+];
 
-function safeJsonParse(raw, fallback = {}) {
-  if (!raw) return fallback;
-  if (typeof raw === 'object') return raw;
-  try {
-    return JSON.parse(raw);
-  } catch {
-    return fallback;
+const inFlight = new Set();
+const waitQueue = [];
+const jitterTimers = new Set();
+const recentScheduleLags = [];
+
+let activeHttpCount = 0;
+let loopTimer = null;
+let outboxTimer = null;
+let firstBootTimer = null;
+let lastPruneAt = 0;
+let lastTickAt = null;
+let lastLoopError = '';
+let outboxProcessing = false;
+let draining = false;
+let loopStartedAt = null;
+
+function getMaxConcurrent() {
+  const val = Number(getSetting('max_concurrent_checks', '5'));
+  if (!Number.isFinite(val)) return 5;
+  return Math.min(50, Math.max(1, Math.round(val)));
+}
+
+function acquireSlot() {
+  const maxConc = getMaxConcurrent();
+  if (activeHttpCount < maxConc) {
+    activeHttpCount += 1;
+    return Promise.resolve(true);
   }
+  if (waitQueue.length >= MAX_QUEUE_SIZE) {
+    return Promise.resolve(false);
+  }
+  return new Promise((resolve) => {
+    waitQueue.push(resolve);
+  });
+}
+
+function releaseSlot() {
+  activeHttpCount = Math.max(0, activeHttpCount - 1);
+  const maxConc = getMaxConcurrent();
+  while (activeHttpCount < maxConc && waitQueue.length > 0) {
+    const next = waitQueue.shift();
+    activeHttpCount += 1;
+    next(true);
+  }
+}
+
+function recordScheduleLag(lagMs) {
+  if (!Number.isFinite(lagMs) || lagMs < 0) return;
+  recentScheduleLags.push(Math.round(lagMs));
+  if (recentScheduleLags.length > 50) {
+    recentScheduleLags.shift();
+  }
+}
+
+export function isWriteMethod(method) {
+  return WRITE_METHODS.has(String(method || 'GET').toUpperCase());
 }
 
 export function evaluateExpectedStatus(statusCode, expectedSpec) {
@@ -64,7 +131,7 @@ export function evaluateExpectedBody(bodyText, expectedRule) {
     const segments = jsonPath.split('.').filter(Boolean);
     let current = parsed;
     for (const seg of segments) {
-      if (current === null || current === undefined || typeof current !== 'object' || !(seg in current)) {
+      if (current === null || current === undefined || typeof current !== 'object' || !Object.hasOwn(current, seg)) {
         return { ok: false, error: `Campo JSON "${jsonPath}" no encontrado en la respuesta.` };
       }
       current = current[seg];
@@ -87,359 +154,971 @@ export function evaluateExpectedBody(bodyText, expectedRule) {
 
 function buildRequestHeadersAndAuth(apiConfig) {
   const headers = {};
-  const rawHeaders = safeJsonParse(apiConfig.headers_json, {});
-  if (rawHeaders && typeof rawHeaders === 'object' && !Array.isArray(rawHeaders)) {
-    for (const [k, v] of Object.entries(rawHeaders)) {
-      if (k && String(k).trim()) {
-        headers[String(k).trim()] = String(v ?? '');
-      }
+  const sensitiveHeaderNames = [];
+
+  const rawHeaders = apiConfig.headers ?? apiConfig.headers_json;
+  const decodedHeaders = decryptHeadersMap(rawHeaders);
+  for (const [k, v] of Object.entries(decodedHeaders)) {
+    const cleanKey = String(k || '').trim();
+    if (!cleanKey) continue;
+    headers[cleanKey] = String(v ?? '');
+    if (isSensitiveHeaderName(cleanKey)) {
+      sensitiveHeaderNames.push(cleanKey);
     }
   }
 
   const authType = String(apiConfig.auth_type || 'none').toLowerCase();
-  const authCfg = safeJsonParse(apiConfig.auth_config_json, {});
+  const authCfg = decryptAuthConfig(apiConfig.auth_config ?? apiConfig.auth_config_json);
 
   if (authType === 'bearer' && authCfg.token) {
     headers['Authorization'] = `Bearer ${String(authCfg.token).trim()}`;
+    sensitiveHeaderNames.push('Authorization');
   } else if (authType === 'api_key' && authCfg.keyName && authCfg.keyValue) {
-    headers[String(authCfg.keyName).trim()] = String(authCfg.keyValue).trim();
+    const kName = String(authCfg.keyName).trim();
+    headers[kName] = String(authCfg.keyValue).trim();
+    sensitiveHeaderNames.push(kName);
   } else if (authType === 'basic' && (authCfg.username || authCfg.password)) {
     const encoded = Buffer.from(`${authCfg.username || ''}:${authCfg.password || ''}`).toString('base64');
     headers['Authorization'] = `Basic ${encoded}`;
+    sensitiveHeaderNames.push('Authorization');
   }
 
-  return headers;
+  return { headers, sensitiveHeaderNames };
 }
 
-export async function executeHttpCheck(apiConfig) {
+function getEffectiveDegradedThreshold(apiConfig) {
+  const apiLevel = Number(apiConfig?.degraded_threshold_ms);
+  if (Number.isFinite(apiLevel) && apiLevel >= 200) return apiLevel;
+  const globalLevel = Number(getSetting('degraded_threshold_ms', '1500'));
+  return Math.max(200, Number.isFinite(globalLevel) ? globalLevel : 1500);
+}
+
+export async function executeHttpCheck(apiConfig, options = {}) {
+  const { dryRun = false } = options;
   const method = String(apiConfig.method || 'GET').toUpperCase();
   const url = String(apiConfig.url || '').trim();
   const timeoutMs = Math.min(60000, Math.max(1000, Number(apiConfig.timeout_ms) || 10000));
-  const degradedThresholdMs = Math.max(200, Number(getSetting('degraded_threshold_ms', '1500')) || 1500);
-  const checkedAt = new Date().toISOString();
+  const degradedThresholdMs = getEffectiveDegradedThreshold(apiConfig);
+  const maxResponseBytes = Math.min(
+    5 * 1024 * 1024,
+    Math.max(4096, Number(getSetting('max_response_bytes', '1048576')) || 1048576)
+  );
+  const captureSnippets = getSetting('capture_response_snippets', 'false') === 'true';
+  const allowlist = getSetting('ssrf_allowlist', '');
+  const localPort = options.localPort ?? getServerPort();
 
-  if (!/^https?:\/\//i.test(url)) {
+  const startedIso = new Date().toISOString();
+
+  // Política de métodos de escritura
+  if (isWriteMethod(method) && !apiConfig.allow_write_method && !options.writeMethodConfirmed) {
+    const finishedIso = new Date().toISOString();
     return {
       status: 'down',
       status_code: null,
       response_time_ms: 0,
-      error_message: 'La URL debe iniciar con http:// o https://',
+      error_message: `Ejecución bloqueada por política: el método ${method} requiere autorización explícita.`,
+      error_category: 'policy',
       response_snippet: '',
-      checked_at: checkedAt,
+      response_bytes: 0,
+      checked_at: finishedIso,
+      started_at: startedIso,
+      finished_at: finishedIso,
+      redirect_count: 0,
     };
   }
 
-  const headers = buildRequestHeadersAndAuth(apiConfig);
-  const fetchOptions = {
-    method,
-    headers,
-    redirect: 'follow',
-  };
+  let headers;
+  let sensitiveHeaderNames;
+  let knownSecrets = [];
+  try {
+    knownSecrets = collectApiSecrets(apiConfig);
+    const built = buildRequestHeadersAndAuth(apiConfig);
+    headers = built.headers;
+    sensitiveHeaderNames = built.sensitiveHeaderNames;
+  } catch (err) {
+    const finishedIso = new Date().toISOString();
+    const isDecryptErr = err instanceof SecretsDecryptionError || err?.code === 'SECRETS_DECRYPTION_FAILED';
+    return {
+      status: 'down',
+      status_code: null,
+      response_time_ms: 0,
+      error_message: isDecryptErr
+        ? 'No se pudieron descifrar las credenciales configuradas para esta API.'
+        : 'Error interno preparando encabezados de autenticación.',
+      error_category: 'internal',
+      response_snippet: '',
+      response_bytes: 0,
+      checked_at: finishedIso,
+      started_at: startedIso,
+      finished_at: finishedIso,
+      redirect_count: 0,
+    };
+  }
 
+  let requestBody = '';
   if (['POST', 'PUT', 'PATCH'].includes(method) && apiConfig.body) {
-    fetchOptions.body = String(apiConfig.body);
+    requestBody = String(apiConfig.body);
     const hasContentType = Object.keys(headers).some((k) => k.toLowerCase() === 'content-type');
     if (!hasContentType) {
       headers['Content-Type'] = 'application/json';
     }
   }
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  fetchOptions.signal = controller.signal;
-
-  const startedAt = performance.now();
+  const startedAtPerf = performance.now();
 
   try {
-    const response = await fetch(url, fetchOptions);
-    const bodyText = await response.text();
-    const responseTimeMs = Math.max(1, Math.round(performance.now() - startedAt));
-    const snippet = bodyText.replace(/\s+/g, ' ').trim().slice(0, 400);
+    const res = await executeSafeHttpRequest({
+      url,
+      method,
+      headers,
+      body: requestBody,
+      timeoutMs,
+      maxResponseBytes,
+      maxRedirects: 5,
+      allowlist,
+      localPort,
+      sensitiveHeaderNames,
+    });
 
-    const statusOk = evaluateExpectedStatus(response.status, apiConfig.expected_status_codes);
+    const finishedIso = new Date().toISOString();
+    const responseTimeMs = res.durationMs;
+    const rawSnippet = res.bodyText.replace(/\s+/g, ' ').trim();
+    const shouldKeepSnippet = dryRun || captureSnippets;
+    const snippetLimit = dryRun ? 300 : 400;
+    const snippet = shouldKeepSnippet
+      ? redactSecretsInText(rawSnippet, knownSecrets).slice(0, snippetLimit)
+      : '';
+
+    const statusOk = evaluateExpectedStatus(res.statusCode, apiConfig.expected_status_codes);
     if (!statusOk) {
       return {
         status: 'down',
-        status_code: response.status,
+        status_code: res.statusCode,
         response_time_ms: responseTimeMs,
-        error_message: `Código HTTP ${response.status} no coincide con lo esperado (${apiConfig.expected_status_codes || '2xx'}).`,
+        error_message: `Código HTTP ${res.statusCode} no coincide con lo esperado (${apiConfig.expected_status_codes || '2xx'}).`,
+        error_category: 'http_status',
         response_snippet: snippet,
-        checked_at: checkedAt,
+        response_bytes: res.responseBytes,
+        checked_at: finishedIso,
+        started_at: startedIso,
+        finished_at: finishedIso,
+        redirect_count: res.redirectCount,
       };
     }
 
-    const bodyEval = evaluateExpectedBody(bodyText, apiConfig.expected_body_contains);
+    const bodyEval = evaluateExpectedBody(res.bodyText, apiConfig.expected_body_contains);
     if (!bodyEval.ok) {
       return {
         status: 'down',
-        status_code: response.status,
+        status_code: res.statusCode,
         response_time_ms: responseTimeMs,
-        error_message: bodyEval.error,
+        error_message: redactSecretsInText(bodyEval.error, knownSecrets),
+        error_category: 'content',
         response_snippet: snippet,
-        checked_at: checkedAt,
+        response_bytes: res.responseBytes,
+        checked_at: finishedIso,
+        started_at: startedIso,
+        finished_at: finishedIso,
+        redirect_count: res.redirectCount,
       };
     }
 
     if (responseTimeMs > degradedThresholdMs) {
       return {
         status: 'degraded',
-        status_code: response.status,
+        status_code: res.statusCode,
         response_time_ms: responseTimeMs,
         error_message: `Latencia elevada (${responseTimeMs} ms > ${degradedThresholdMs} ms).`,
+        error_category: 'none',
         response_snippet: snippet,
-        checked_at: checkedAt,
+        response_bytes: res.responseBytes,
+        checked_at: finishedIso,
+        started_at: startedIso,
+        finished_at: finishedIso,
+        redirect_count: res.redirectCount,
       };
     }
 
     return {
       status: 'up',
-      status_code: response.status,
+      status_code: res.statusCode,
       response_time_ms: responseTimeMs,
       error_message: '',
+      error_category: 'none',
       response_snippet: snippet,
-      checked_at: checkedAt,
+      response_bytes: res.responseBytes,
+      checked_at: finishedIso,
+      started_at: startedIso,
+      finished_at: finishedIso,
+      redirect_count: res.redirectCount,
     };
   } catch (err) {
-    const responseTimeMs = Math.max(1, Math.round(performance.now() - startedAt));
-    let errorMessage = err?.message || 'Error de conexión';
-    if (err?.name === 'AbortError') {
-      errorMessage = `Tiempo de espera agotado (timeout de ${timeoutMs} ms).`;
-    } else if (err?.cause?.message) {
-      errorMessage = `${errorMessage} (${err.cause.message})`;
+    const finishedIso = new Date().toISOString();
+    const responseTimeMs = Math.max(1, Math.round(performance.now() - startedAtPerf));
+    let category = err?.errorCategory || 'connection';
+    if (err instanceof SsrfPolicyError || err?.code === 'SSRF_POLICY_BLOCKED') {
+      category = 'policy';
+    }
+    const safeMsg = redactSecretsInText(err?.message || 'Error de conexión', knownSecrets);
+
+    if (category === 'policy') {
+      console.warn(`[Monitor SSRF] Rechazo de política para "${apiConfig.name || 'prueba'}": ${safeMsg}`);
     }
 
     return {
       status: 'down',
       status_code: null,
       response_time_ms: responseTimeMs,
-      error_message: errorMessage,
+      error_message: safeMsg,
+      error_category: category,
       response_snippet: '',
-      checked_at: checkedAt,
+      response_bytes: 0,
+      checked_at: finishedIso,
+      started_at: startedIso,
+      finished_at: finishedIso,
+      redirect_count: 0,
     };
-  } finally {
-    clearTimeout(timer);
   }
 }
 
-export async function runApiCheck(apiId) {
+function enqueueOutbox(tx, { dedupeKey, apiId, incidentId, eventType, payload, nextAttemptAtIso }) {
+  const nowIso = new Date().toISOString();
+  tx.prepare(`
+    INSERT OR IGNORE INTO notification_outbox (
+      dedupe_key, api_id, incident_id, event_type, payload_json, status,
+      attempts, max_attempts, next_attempt_at, last_error, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, 'pending', 0, 5, ?, '', ?, ?)
+  `).run(
+    dedupeKey,
+    apiId,
+    incidentId,
+    eventType,
+    JSON.stringify(payload || {}),
+    nextAttemptAtIso || nowIso,
+    nowIso,
+    nowIso
+  );
+}
+
+export async function runApiCheck(apiId, options = {}) {
+  if (draining) return null;
   const id = Number(apiId);
-  if (inFlight.has(id)) {
-    return null;
-  }
+  if (!Number.isInteger(id) || id <= 0) return null;
+  if (inFlight.has(id)) return null;
 
   const row = getDb().prepare('SELECT * FROM apis WHERE id = ?').get(id);
   if (!row) return null;
-
   const api = toPlain(row);
+  if (api.archived_at) return null;
+
+  // Política de métodos de escritura antes de ejecutar
+  if (isWriteMethod(api.method) && !api.allow_write_method) {
+    return {
+      blocked: true,
+      error: `El método ${api.method} requiere autorización explícita antes de ejecutarse.`,
+    };
+  }
+
+  const origin = options.origin || (api.is_demo ? 'demo' : 'scheduler');
+  const scheduledAtIso = options.scheduledAt || null;
+
   inFlight.add(id);
+  let slotAcquired = false;
 
   try {
-    const check = await executeHttpCheck(api);
-    const db = getDb();
+    slotAcquired = await acquireSlot();
+    if (!slotAcquired || draining) {
+      return null;
+    }
 
-    const insertRes = db
-      .prepare(`
-        INSERT INTO checks (api_id, status, status_code, response_time_ms, error_message, response_snippet, checked_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-      `)
-      .run(
-        id,
-        check.status,
-        check.status_code,
-        check.response_time_ms,
-        check.error_message,
-        check.response_snippet,
-        check.checked_at
-      );
+    if (scheduledAtIso) {
+      const lag = Date.now() - new Date(scheduledAtIso).getTime();
+      if (lag >= 0) recordScheduleLag(lag);
+    }
 
-    check.id = Number(insertRes.lastInsertRowid);
-    const threshold = Math.max(1, Number(api.failure_threshold) || 1);
-    let newConsecutiveFailures = Number(api.consecutive_failures) || 0;
+    const check = await executeHttpCheck(api, { dryRun: false });
+
     let incidentEvent = null;
-    let alertResult = null;
+    let affectedIncident = null;
+    let queuedOutboxKeys = [];
 
-    if (check.status === 'down') {
-      newConsecutiveFailures += 1;
-      db.prepare(`
-        UPDATE apis
-        SET current_status = 'down',
-            consecutive_failures = ?,
-            last_checked_at = ?,
-            last_status_code = ?,
-            last_response_time_ms = ?,
-            last_error = ?,
-            updated_at = ?
-        WHERE id = ?
-      `).run(
-        newConsecutiveFailures,
-        check.checked_at,
-        check.status_code,
-        check.response_time_ms,
-        check.error_message,
-        check.checked_at,
-        id
-      );
+    const updatedApi = withTransaction((tx) => {
+      // Leer estado actual dentro de la transacción
+      const freshRow = tx.prepare('SELECT * FROM apis WHERE id = ?').get(id);
+      if (!freshRow) return null;
+      const freshApi = toPlain(freshRow);
 
-      if (newConsecutiveFailures >= threshold) {
-        const openRow = db
-          .prepare("SELECT * FROM incidents WHERE api_id = ? AND status = 'open' ORDER BY started_at DESC LIMIT 1")
+      const insertRes = tx
+        .prepare(`
+          INSERT INTO checks (
+            api_id, status, status_code, response_time_ms, error_message, response_snippet,
+            origin, scheduled_at, started_at, finished_at, error_category, response_bytes,
+            is_demo, checked_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `)
+        .run(
+          id,
+          check.status,
+          check.status_code,
+          check.response_time_ms,
+          check.error_message,
+          check.response_snippet,
+          origin,
+          scheduledAtIso,
+          check.started_at,
+          check.finished_at,
+          check.error_category || 'none',
+          check.response_bytes ?? 0,
+          freshApi.is_demo ? 1 : 0,
+          check.checked_at
+        );
+      check.id = Number(insertRes.lastInsertRowid);
+
+      const failureThreshold = Math.max(1, Number(freshApi.failure_threshold) || 1);
+      const recoveryThreshold = Math.max(1, Number(freshApi.recovery_threshold) || 1);
+
+      if (check.status === 'down') {
+        const newConsecutiveFailures = (Number(freshApi.consecutive_failures) || 0) + 1;
+        const firstFailureAt = freshApi.first_failure_at || check.checked_at;
+
+        tx.prepare(`
+          UPDATE apis
+          SET current_status = 'down',
+              consecutive_failures = ?,
+              consecutive_successes = 0,
+              first_failure_at = ?,
+              last_checked_at = ?,
+              last_status_code = ?,
+              last_response_time_ms = ?,
+              last_error = ?,
+              updated_at = ?
+          WHERE id = ?
+        `).run(
+          newConsecutiveFailures,
+          firstFailureAt,
+          check.checked_at,
+          check.status_code,
+          check.response_time_ms,
+          check.error_message,
+          check.checked_at,
+          id
+        );
+
+        if (newConsecutiveFailures >= failureThreshold) {
+          const openRow = tx
+            .prepare("SELECT * FROM incidents WHERE api_id = ? AND incident_type = 'outage' AND status = 'open' LIMIT 1")
+            .get(id);
+
+          let incident;
+          if (!openRow) {
+            const incRes = tx
+              .prepare(`
+                INSERT INTO incidents (
+                  api_id, incident_type, status, started_at, first_failure_at, confirmed_at,
+                  failure_reason, last_status_code, alert_sent, recovery_sent
+                ) VALUES (?, 'outage', 'open', ?, ?, ?, ?, ?, 0, 0)
+              `)
+              .run(
+                id,
+                check.checked_at,
+                firstFailureAt,
+                check.checked_at,
+                check.error_message,
+                check.status_code
+              );
+            incident = {
+              id: Number(incRes.lastInsertRowid),
+              api_id: id,
+              incident_type: 'outage',
+              status: 'open',
+              started_at: check.checked_at,
+              first_failure_at: firstFailureAt,
+              confirmed_at: check.checked_at,
+              failure_reason: check.error_message,
+              last_status_code: check.status_code,
+              alert_sent: 0,
+              recovery_sent: 0,
+            };
+            incidentEvent = 'opened';
+          } else {
+            incident = toPlain(openRow);
+            tx.prepare('UPDATE incidents SET failure_reason = ?, last_status_code = ? WHERE id = ?').run(
+              check.error_message,
+              check.status_code,
+              incident.id
+            );
+            incident.failure_reason = check.error_message;
+            incident.last_status_code = check.status_code;
+          }
+          affectedIncident = incident;
+
+          if (!incident.alert_sent) {
+            const cooldownRow = tx.prepare("SELECT value FROM settings WHERE key = 'alert_cooldown_minutes'").get();
+            const cooldownMin = Math.max(0, Number(cooldownRow?.value ?? 15) || 0);
+            const lastAlertRow = tx
+              .prepare(`
+                SELECT sent_at FROM email_logs
+                WHERE api_id = ? AND event_type = 'down' AND status IN ('sent', 'simulated')
+                ORDER BY sent_at DESC LIMIT 1
+              `)
+              .get(id);
+
+            let nextAttemptAtIso = check.checked_at;
+            if (cooldownMin > 0 && lastAlertRow?.sent_at) {
+              const eligibleMs = new Date(lastAlertRow.sent_at).getTime() + cooldownMin * 60_000;
+              if (eligibleMs > new Date(check.checked_at).getTime()) {
+                nextAttemptAtIso = new Date(eligibleMs).toISOString();
+              }
+            }
+
+            const dedupeKey = `down:incident:${incident.id}`;
+            enqueueOutbox(tx, {
+              dedupeKey,
+              apiId: id,
+              incidentId: incident.id,
+              eventType: 'down',
+              payload: { check },
+              nextAttemptAtIso,
+            });
+            queuedOutboxKeys.push(dedupeKey);
+          }
+        }
+      } else {
+        // up o degraded
+        const newConsecutiveSuccesses = (Number(freshApi.consecutive_successes) || 0) + 1;
+        tx.prepare(`
+          UPDATE apis
+          SET current_status = ?,
+              consecutive_failures = 0,
+              consecutive_successes = ?,
+              first_failure_at = NULL,
+              last_checked_at = ?,
+              last_status_code = ?,
+              last_response_time_ms = ?,
+              last_error = ?,
+              updated_at = ?
+          WHERE id = ?
+        `).run(
+          check.status,
+          newConsecutiveSuccesses,
+          check.checked_at,
+          check.status_code,
+          check.response_time_ms,
+          check.error_message,
+          check.checked_at,
+          id
+        );
+
+        const openRow = tx
+          .prepare("SELECT * FROM incidents WHERE api_id = ? AND incident_type = 'outage' AND status = 'open' LIMIT 1")
           .get(id);
 
-        let incident;
-        if (!openRow) {
-          const incRes = db
-            .prepare(`
-              INSERT INTO incidents (api_id, status, started_at, failure_reason, last_status_code, alert_sent, recovery_sent)
-              VALUES (?, 'open', ?, ?, ?, 0, 0)
-            `)
-            .run(id, check.checked_at, check.error_message, check.status_code);
-          incident = {
-            id: Number(incRes.lastInsertRowid),
-            api_id: id,
-            status: 'open',
-            started_at: check.checked_at,
-            failure_reason: check.error_message,
-            last_status_code: check.status_code,
-            alert_sent: 0,
-          };
-          incidentEvent = 'opened';
-        } else {
-          incident = toPlain(openRow);
-          db.prepare('UPDATE incidents SET failure_reason = ?, last_status_code = ? WHERE id = ?').run(
-            check.error_message,
-            check.status_code,
-            incident.id
+        if (openRow && newConsecutiveSuccesses >= recoveryThreshold) {
+          const incident = toPlain(openRow);
+          const durationSeconds = Math.max(
+            1,
+            Math.round((new Date(check.checked_at).getTime() - new Date(incident.started_at).getTime()) / 1000)
           );
-        }
+          const isPartial = check.status === 'degraded';
+          const resolutionType = isPartial ? 'partial_degraded' : 'full';
 
-        if (!incident.alert_sent) {
-          const cooldownMin = Math.max(0, Number(getSetting('alert_cooldown_minutes', '15')) || 0);
-          const lastAlertRow = db
-            .prepare("SELECT sent_at FROM email_logs WHERE api_id = ? AND event_type = 'down' ORDER BY sent_at DESC LIMIT 1")
-            .get(id);
-          const inCooldown =
-            cooldownMin > 0 &&
-            lastAlertRow &&
-            Date.now() - new Date(lastAlertRow.sent_at).getTime() < cooldownMin * 60_000;
+          tx.prepare(`
+            UPDATE incidents
+            SET status = 'resolved',
+                resolved_at = ?,
+                duration_seconds = ?,
+                resolution_type = ?
+            WHERE id = ?
+          `).run(check.checked_at, durationSeconds, resolutionType, incident.id);
 
-          if (!inCooldown) {
-            alertResult = await sendAlertEmail({ eventType: 'down', api, incident, check });
-            if (alertResult.ok) {
-              db.prepare('UPDATE incidents SET alert_sent = 1 WHERE id = ?').run(incident.id);
+          incident.status = 'resolved';
+          incident.resolved_at = check.checked_at;
+          incident.duration_seconds = durationSeconds;
+          incident.resolution_type = resolutionType;
+          affectedIncident = incident;
+          incidentEvent = isPartial ? 'partial_resolved' : 'resolved';
+
+          // Cancelar alerta 'down' pendiente si nunca se envió
+          if (!incident.alert_sent) {
+            tx.prepare(`
+              UPDATE notification_outbox
+              SET status = 'cancelled', updated_at = ?
+              WHERE incident_id = ? AND event_type = 'down' AND status IN ('pending', 'failed')
+            `).run(check.checked_at, incident.id);
+          } else {
+            const notifyRow = tx.prepare("SELECT value FROM settings WHERE key = 'notify_on_recovery'").get();
+            const notifyRecovery = (notifyRow?.value ?? 'true') === 'true';
+            if (notifyRecovery) {
+              const eventType = isPartial ? 'partial_recovery' : 'recovery';
+              const dedupeKey = `${eventType}:incident:${incident.id}`;
+              enqueueOutbox(tx, {
+                dedupeKey,
+                apiId: id,
+                incidentId: incident.id,
+                eventType,
+                payload: { check },
+                nextAttemptAtIso: check.checked_at,
+              });
+              queuedOutboxKeys.push(dedupeKey);
             }
           }
         }
       }
-    } else {
-      newConsecutiveFailures = 0;
-      db.prepare(`
-        UPDATE apis
-        SET current_status = ?,
-            consecutive_failures = 0,
-            last_checked_at = ?,
-            last_status_code = ?,
-            last_response_time_ms = ?,
-            last_error = ?,
-            updated_at = ?
-        WHERE id = ?
-      `).run(
-        check.status,
-        check.checked_at,
-        check.status_code,
-        check.response_time_ms,
-        check.error_message,
-        check.checked_at,
-        id
-      );
 
-      const openRow = db
-        .prepare("SELECT * FROM incidents WHERE api_id = ? AND status = 'open' ORDER BY started_at DESC LIMIT 1")
-        .get(id);
+      return toPlain(tx.prepare('SELECT * FROM apis WHERE id = ?').get(id));
+    });
 
-      if (openRow) {
-        const incident = toPlain(openRow);
-        const durationSeconds = Math.max(
-          1,
-          Math.round((new Date(check.checked_at).getTime() - new Date(incident.started_at).getTime()) / 1000)
-        );
-        db.prepare(`
-          UPDATE incidents
-          SET status = 'resolved',
-              resolved_at = ?,
-              duration_seconds = ?
-          WHERE id = ?
-        `).run(check.checked_at, durationSeconds, incident.id);
+    if (!updatedApi) return null;
 
-        incident.resolved_at = check.checked_at;
-        incident.duration_seconds = durationSeconds;
-        incidentEvent = 'resolved';
-
-        const notifyRecovery = getSetting('notify_on_recovery', 'true') === 'true';
-        if (notifyRecovery && incident.alert_sent) {
-          alertResult = await sendAlertEmail({ eventType: 'recovery', api, incident, check });
-          if (alertResult.ok) {
-            db.prepare('UPDATE incidents SET recovery_sent = 1 WHERE id = ?').run(incident.id);
-          }
-        }
+    let alertResult = null;
+    if (origin === 'manual') {
+      const processed = await processOutboxOnce();
+      if (queuedOutboxKeys.length > 0) {
+        alertResult = processed.results.find((r) => queuedOutboxKeys.includes(r.dedupeKey)) || null;
       }
+    } else if (queuedOutboxKeys.length > 0) {
+      processOutboxOnce().catch((err) => {
+        console.error('[Outbox] Error procesando alertas en segundo plano:', err.message);
+      });
     }
 
-    const updatedApi = toPlain(db.prepare('SELECT * FROM apis WHERE id = ?').get(id));
-    return { check, api: updatedApi, incidentEvent, alertResult };
+    return { check, api: updatedApi, incident: affectedIncident, incidentEvent, alertResult };
   } finally {
+    if (slotAcquired) releaseSlot();
     inFlight.delete(id);
   }
 }
 
-function pruneOldChecks() {
-  const now = Date.now();
-  if (now - lastPruneAt < 60 * 60 * 1000) return;
-  lastPruneAt = now;
-  const cutoffIso = new Date(now - 90 * 24 * 60 * 60 * 1000).toISOString();
+export async function processOutboxOnce({ limit = 20 } = {}) {
+  if (outboxProcessing) {
+    return { processed: 0, results: [] };
+  }
+  outboxProcessing = true;
+  const results = [];
+
   try {
-    getDb().prepare('DELETE FROM checks WHERE checked_at < ?').run(cutoffIso);
-  } catch (err) {
-    console.error('[Monitor] Error al depurar historial antiguo:', err.message);
+    const db = getDb();
+    const nowIso = new Date().toISOString();
+    const rows = db
+      .prepare(`
+        SELECT * FROM notification_outbox
+        WHERE status IN ('pending', 'failed')
+          AND next_attempt_at <= ?
+          AND attempts < max_attempts
+        ORDER BY next_attempt_at ASC, id ASC
+        LIMIT ?
+      `)
+      .all(nowIso, limit)
+      .map(toPlain);
+
+    for (const item of rows) {
+      const incRow = item.incident_id
+        ? db.prepare('SELECT * FROM incidents WHERE id = ?').get(item.incident_id)
+        : null;
+      const incident = incRow ? toPlain(incRow) : null;
+
+      // Cancelar alerta de caída si el incidente ya fue resuelto antes de enviarse
+      if (item.event_type === 'down' && incident && incident.status === 'resolved') {
+        db.prepare(`
+          UPDATE notification_outbox
+          SET status = 'cancelled', updated_at = ?
+          WHERE id = ?
+        `).run(new Date().toISOString(), item.id);
+        continue;
+      }
+
+      const apiRow = item.api_id ? db.prepare('SELECT * FROM apis WHERE id = ?').get(item.api_id) : null;
+      if (!apiRow) {
+        db.prepare(`
+          UPDATE notification_outbox
+          SET status = 'cancelled', last_error = 'API eliminada', updated_at = ?
+          WHERE id = ?
+        `).run(new Date().toISOString(), item.id);
+        continue;
+      }
+      const api = toPlain(apiRow);
+
+      let payload = {};
+      try {
+        payload = JSON.parse(item.payload_json || '{}');
+      } catch {
+        payload = {};
+      }
+
+      const attemptNum = Number(item.attempts || 0) + 1;
+      const sendRes = await sendAlertEmail({
+        eventType: item.event_type,
+        api,
+        incident,
+        check: payload.check || null,
+      });
+
+      const finishedIso = new Date().toISOString();
+      if (sendRes.ok) {
+        withTransaction((tx) => {
+          tx.prepare(`
+            UPDATE notification_outbox
+            SET status = ?,
+                attempts = ?,
+                email_log_id = ?,
+                last_error = '',
+                sent_at = ?,
+                updated_at = ?
+            WHERE id = ?
+          `).run(sendRes.status === 'simulated' ? 'simulated' : 'sent', attemptNum, sendRes.logId ?? null, finishedIso, finishedIso, item.id);
+
+          if (incident) {
+            if (item.event_type === 'down') {
+              tx.prepare('UPDATE incidents SET alert_sent = 1 WHERE id = ?').run(incident.id);
+            } else if (item.event_type === 'recovery' || item.event_type === 'partial_recovery') {
+              tx.prepare('UPDATE incidents SET recovery_sent = 1 WHERE id = ?').run(incident.id);
+            }
+          }
+        });
+      } else {
+        const maxAttempts = Number(item.max_attempts || 5);
+        const isDead = attemptNum >= maxAttempts;
+        const backoffSec = OUTBOX_BACKOFF_SECONDS[Math.min(attemptNum - 1, OUTBOX_BACKOFF_SECONDS.length - 1)];
+        const nextRetryIso = new Date(Date.now() + backoffSec * 1000).toISOString();
+
+        db.prepare(`
+          UPDATE notification_outbox
+          SET status = ?,
+              attempts = ?,
+              email_log_id = ?,
+              last_error = ?,
+              next_attempt_at = ?,
+              updated_at = ?
+          WHERE id = ?
+        `).run(
+          isDead ? 'dead' : 'failed',
+          attemptNum,
+          sendRes.logId ?? null,
+          redactSecretsInText(sendRes.error || 'Error de envío'),
+          nextRetryIso,
+          finishedIso,
+          item.id
+        );
+      }
+
+      results.push({
+        id: item.id,
+        dedupeKey: item.dedupe_key,
+        eventType: item.event_type,
+        ok: sendRes.ok,
+        status: sendRes.status,
+        error: sendRes.error || null,
+        logId: sendRes.logId ?? null,
+      });
+    }
+
+    return { processed: results.length, results };
+  } finally {
+    outboxProcessing = false;
   }
 }
 
-async function tick() {
-  pruneOldChecks();
+function getLatencyBucketKey(ms) {
+  for (const b of LATENCY_BUCKETS) {
+    if (ms <= b.max) return b.key;
+  }
+  return '5000+';
+}
+
+export function pruneAndConsolidateChecks({ force = false, retentionDaysOverride = null } = {}) {
+  const now = Date.now();
+  if (!force && now - lastPruneAt < 60 * 60 * 1000) {
+    return { consolidated: 0, deleted: 0 };
+  }
+  lastPruneAt = now;
+
+  const rawDays = retentionDaysOverride ?? Number(getSetting('retention_days', '90'));
+  const retentionDays = Math.min(3650, Math.max(1, Number.isFinite(rawDays) ? rawDays : 90));
+  const cutoffIso = new Date(now - retentionDays * 24 * 60 * 60 * 1000).toISOString();
+
+  try {
+    return withTransaction((tx) => {
+      const oldRows = tx
+        .prepare(`
+          SELECT api_id, status, response_time_ms, is_demo, checked_at
+          FROM checks
+          WHERE checked_at < ?
+          ORDER BY checked_at ASC
+        `)
+        .all(cutoffIso)
+        .map(toPlain);
+
+      if (oldRows.length === 0) {
+        return { consolidated: 0, deleted: 0 };
+      }
+
+      const agg = new Map();
+      for (const r of oldRows) {
+        const d = new Date(r.checked_at);
+        d.setUTCMinutes(0, 0, 0);
+        const bucketStart = d.toISOString();
+        const isDemo = r.is_demo ? 1 : 0;
+        const key = `${r.api_id}|${bucketStart}|${isDemo}`;
+
+        if (!agg.has(key)) {
+          agg.set(key, {
+            apiId: r.api_id,
+            bucketStart,
+            isDemo,
+            total: 0,
+            up: 0,
+            degraded: 0,
+            down: 0,
+            latCount: 0,
+            latSum: 0,
+            latMin: null,
+            latMax: null,
+            hist: {},
+          });
+        }
+        const entry = agg.get(key);
+        entry.total += 1;
+        if (r.status === 'up') entry.up += 1;
+        else if (r.status === 'degraded') entry.degraded += 1;
+        else entry.down += 1;
+
+        if (typeof r.response_time_ms === 'number' && Number.isFinite(r.response_time_ms)) {
+          const lat = Math.round(r.response_time_ms);
+          entry.latCount += 1;
+          entry.latSum += lat;
+          entry.latMin = entry.latMin === null ? lat : Math.min(entry.latMin, lat);
+          entry.latMax = entry.latMax === null ? lat : Math.max(entry.latMax, lat);
+          const bk = getLatencyBucketKey(lat);
+          entry.hist[bk] = (entry.hist[bk] || 0) + 1;
+        }
+      }
+
+      const selectExisting = tx.prepare(`
+        SELECT * FROM check_rollups
+        WHERE api_id = ? AND bucket_start = ? AND is_demo = ?
+      `);
+      const upsertStmt = tx.prepare(`
+        INSERT INTO check_rollups (
+          api_id, bucket_start, is_demo, total_checks, up_checks, degraded_checks, down_checks,
+          latency_count, latency_sum, latency_min, latency_max, latency_hist_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(api_id, bucket_start, is_demo) DO UPDATE SET
+          total_checks = excluded.total_checks,
+          up_checks = excluded.up_checks,
+          degraded_checks = excluded.degraded_checks,
+          down_checks = excluded.down_checks,
+          latency_count = excluded.latency_count,
+          latency_sum = excluded.latency_sum,
+          latency_min = excluded.latency_min,
+          latency_max = excluded.latency_max,
+          latency_hist_json = excluded.latency_hist_json
+      `);
+
+      for (const e of agg.values()) {
+        const prev = selectExisting.get(e.apiId, e.bucketStart, e.isDemo);
+        if (prev) {
+          let prevHist = {};
+          try {
+            prevHist = JSON.parse(prev.latency_hist_json || '{}');
+          } catch {
+            prevHist = {};
+          }
+          for (const [bk, count] of Object.entries(e.hist)) {
+            prevHist[bk] = (prevHist[bk] || 0) + count;
+          }
+          const minLat =
+            prev.latency_min === null
+              ? e.latMin
+              : e.latMin === null
+                ? Number(prev.latency_min)
+                : Math.min(Number(prev.latency_min), e.latMin);
+          const maxLat =
+            prev.latency_max === null
+              ? e.latMax
+              : e.latMax === null
+                ? Number(prev.latency_max)
+                : Math.max(Number(prev.latency_max), e.latMax);
+
+          upsertStmt.run(
+            e.apiId,
+            e.bucketStart,
+            e.isDemo,
+            Number(prev.total_checks) + e.total,
+            Number(prev.up_checks) + e.up,
+            Number(prev.degraded_checks) + e.degraded,
+            Number(prev.down_checks) + e.down,
+            Number(prev.latency_count) + e.latCount,
+            Number(prev.latency_sum) + e.latSum,
+            minLat,
+            maxLat,
+            JSON.stringify(prevHist)
+          );
+        } else {
+          upsertStmt.run(
+            e.apiId,
+            e.bucketStart,
+            e.isDemo,
+            e.total,
+            e.up,
+            e.degraded,
+            e.down,
+            e.latCount,
+            e.latSum,
+            e.latMin,
+            e.latMax,
+            JSON.stringify(e.hist)
+          );
+        }
+      }
+
+      const delRes = tx.prepare('DELETE FROM checks WHERE checked_at < ?').run(cutoffIso);
+      return { consolidated: oldRows.length, deleted: Number(delRes.changes || 0), buckets: agg.size };
+    });
+  } catch (err) {
+    lastLoopError = `Error consolidando historial: ${err.message}`;
+    console.error('[Monitor] Error al consolidar/depurar historial antiguo:', err.message);
+    return { consolidated: 0, deleted: 0, error: err.message };
+  }
+}
+
+async function tick({ isInitialBoot = false } = {}) {
+  if (draining) return;
+  lastTickAt = new Date().toISOString();
+  pruneAndConsolidateChecks();
+
   let rows;
   try {
     rows = getDb()
-      .prepare('SELECT id, interval_seconds, last_checked_at FROM apis WHERE enabled = 1')
-      .all();
-  } catch {
+      .prepare('SELECT id, interval_seconds, last_checked_at, method, allow_write_method FROM apis WHERE enabled = 1 AND archived_at IS NULL')
+      .all()
+      .map(toPlain);
+  } catch (err) {
+    lastLoopError = err.message;
     return;
   }
 
   const nowMs = Date.now();
+  const dueApis = [];
   for (const row of rows) {
     const apiId = Number(row.id);
     if (inFlight.has(apiId)) continue;
+    if (isWriteMethod(row.method) && !row.allow_write_method) continue;
 
     const intervalMs = Math.max(10, Number(row.interval_seconds) || 60) * 1000;
     const lastMs = row.last_checked_at ? new Date(row.last_checked_at).getTime() : 0;
-
     if (!lastMs || nowMs - lastMs >= intervalMs) {
-      runApiCheck(apiId).catch((err) => {
-        console.error(`[Monitor] Error revisando API #${apiId}:`, err.message);
-      });
+      dueApis.push({ apiId, intervalMs, scheduledAt: new Date(nowMs).toISOString() });
     }
   }
+
+  dueApis.forEach((item, idx) => {
+    if (isInitialBoot && dueApis.length > 1) {
+      // Dispersión inicial anti-burst (0..min(interval, 10s))
+      const maxSpread = Math.min(item.intervalMs, 10_000);
+      const delay = Math.min(maxSpread, idx * 450 + Math.floor(Math.random() * 400));
+      const t = setTimeout(() => {
+        jitterTimers.delete(t);
+        if (!draining) {
+          runApiCheck(item.apiId, { origin: 'scheduler', scheduledAt: item.scheduledAt }).catch((err) => {
+            lastLoopError = err.message;
+            console.error(`[Monitor] Error revisando API #${item.apiId}:`, err.message);
+          });
+        }
+      }, delay);
+      jitterTimers.add(t);
+    } else {
+      runApiCheck(item.apiId, { origin: 'scheduler', scheduledAt: item.scheduledAt }).catch((err) => {
+        lastLoopError = err.message;
+        console.error(`[Monitor] Error revisando API #${item.apiId}:`, err.message);
+      });
+    }
+  });
+}
+
+export function getMonitorHealth() {
+  const nowMs = Date.now();
+  const loopActive = Boolean(loopTimer);
+  const lastTickAgeMs = lastTickAt ? Math.max(0, nowMs - new Date(lastTickAt).getTime()) : null;
+  // Considerar atrasado si el loop está activo y pasaron > 30s desde último tick
+  const stale = loopActive ? lastTickAgeMs === null || lastTickAgeMs > 30_000 : false;
+
+  let outboxPending = 0;
+  let outboxFailed = 0;
+  let outboxDead = 0;
+  let dbOk = true;
+  try {
+    const db = getDb();
+    outboxPending = Number(db.prepare("SELECT COUNT(*) AS c FROM notification_outbox WHERE status = 'pending'").get().c);
+    outboxFailed = Number(db.prepare("SELECT COUNT(*) AS c FROM notification_outbox WHERE status = 'failed'").get().c);
+    outboxDead = Number(db.prepare("SELECT COUNT(*) AS c FROM notification_outbox WHERE status = 'dead'").get().c);
+  } catch {
+    dbOk = false;
+  }
+
+  const avgScheduleLagMs = recentScheduleLags.length
+    ? Math.round(recentScheduleLags.reduce((s, v) => s + v, 0) / recentScheduleLags.length)
+    : 0;
+
+  return {
+    loopActive,
+    draining,
+    stale,
+    dbOk,
+    lastTickAt,
+    lastTickAgeMs,
+    inFlightCount: inFlight.size,
+    activeHttpCount,
+    queueDepth: waitQueue.length,
+    maxConcurrent: getMaxConcurrent(),
+    avgScheduleLagMs,
+    outboxPending,
+    outboxFailed,
+    outboxDead,
+    lastError: lastLoopError || null,
+    uptimeSeconds: loopStartedAt ? Math.round((nowMs - loopStartedAt) / 1000) : 0,
+  };
 }
 
 export function startMonitorLoop() {
   if (loopTimer) return;
-  loopTimer = setInterval(tick, 5000);
-  // Primera verificación poco después de arrancar
-  setTimeout(tick, 2000);
+  draining = false;
+  loopStartedAt = Date.now();
+  loopTimer = setInterval(() => tick({ isInitialBoot: false }), 5000);
+  outboxTimer = setInterval(() => {
+    if (!draining) {
+      processOutboxOnce().catch((err) => {
+        lastLoopError = err.message;
+      });
+    }
+  }, 15_000);
+  firstBootTimer = setTimeout(() => {
+    firstBootTimer = null;
+    tick({ isInitialBoot: true });
+  }, 2000);
 }
 
-export function stopMonitorLoop() {
+export async function stopMonitorLoop({ waitMs = 10_000 } = {}) {
+  draining = true;
+  if (firstBootTimer) {
+    clearTimeout(firstBootTimer);
+    firstBootTimer = null;
+  }
   if (loopTimer) {
     clearInterval(loopTimer);
     loopTimer = null;
   }
+  if (outboxTimer) {
+    clearInterval(outboxTimer);
+    outboxTimer = null;
+  }
+  for (const t of jitterTimers) {
+    clearTimeout(t);
+  }
+  jitterTimers.clear();
+
+  const deadline = Date.now() + Math.max(0, waitMs);
+  while (inFlight.size > 0 && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  draining = false;
 }

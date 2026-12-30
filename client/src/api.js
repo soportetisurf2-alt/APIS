@@ -1,12 +1,43 @@
-const TOKEN_KEY = 'apipulse_token';
+const LEGACY_TOKEN_KEY = 'apipulse_token';
+const CSRF_COOKIE_NAME = 'apipulse_csrf';
+const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
-export function getToken() {
-  return localStorage.getItem(TOKEN_KEY) || '';
+// Limpieza única del token legado en localStorage (ahora se usa cookie HttpOnly)
+try {
+  if (typeof window !== 'undefined' && window.localStorage) {
+    window.localStorage.removeItem(LEGACY_TOKEN_KEY);
+  }
+} catch {
+  // Ignorar si localStorage no está disponible
 }
 
-export function setToken(token) {
-  if (token) localStorage.setItem(TOKEN_KEY, token);
-  else localStorage.removeItem(TOKEN_KEY);
+let memoryCsrfToken = '';
+
+export function setCsrfToken(token) {
+  memoryCsrfToken = token ? String(token) : '';
+}
+
+function readCookie(name) {
+  if (typeof document === 'undefined' || !document.cookie) return '';
+  const parts = document.cookie.split(';');
+  for (const part of parts) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const k = part.slice(0, idx).trim();
+    if (k === name) {
+      const val = part.slice(idx + 1).trim();
+      try {
+        return decodeURIComponent(val);
+      } catch {
+        return val;
+      }
+    }
+  }
+  return '';
+}
+
+export function getCsrfToken() {
+  return readCookie(CSRF_COOKIE_NAME) || memoryCsrfToken || '';
 }
 
 let onUnauthorized = null;
@@ -15,25 +46,42 @@ export function setUnauthorizedHandler(fn) {
 }
 
 async function request(url, options = {}) {
+  const method = String(options.method || 'GET').toUpperCase();
   const headers = {
     ...(options.headers || {}),
   };
-  if (options.body && typeof options.body === 'object' && !(options.body instanceof FormData)) {
+  let body = options.body;
+  if (body && typeof body === 'object' && !(body instanceof FormData)) {
     headers['Content-Type'] = 'application/json';
-    options.body = JSON.stringify(options.body);
-  }
-  const token = getToken();
-  if (token && !headers.Authorization) {
-    headers.Authorization = `Bearer ${token}`;
+    body = JSON.stringify(body);
   }
 
-  const res = await fetch(url, { ...options, headers });
+  if (MUTATING_METHODS.has(method)) {
+    const csrf = getCsrfToken();
+    if (csrf && !headers['X-CSRF-Token']) {
+      headers['X-CSRF-Token'] = csrf;
+    }
+  }
+
+  const res = await fetch(url, {
+    ...options,
+    method,
+    headers,
+    body,
+    credentials: 'same-origin',
+  });
+
   const contentType = res.headers.get('content-type') || '';
   const data = contentType.includes('application/json') ? await res.json() : await res.text();
 
   if (!res.ok) {
-    if (res.status === 401 && token && onUnauthorized && !url.includes('/api/auth/login')) {
-      setToken('');
+    if (
+      res.status === 401 &&
+      onUnauthorized &&
+      !url.includes('/api/auth/login') &&
+      !url.includes('/api/auth/me')
+    ) {
+      setCsrfToken('');
       onUnauthorized();
     }
     const err = new Error((data && data.error) || `Error HTTP ${res.status}`);
@@ -65,27 +113,60 @@ export const api = {
   // Mock state
   getMockState: () => request('/api/mock/notifications/state'),
   toggleMockFail: (failing) =>
-    request('/api/mock/notifications/toggle', { method: 'POST', body: failing === undefined ? {} : { failing } }),
+    request('/api/mock/notifications/toggle', {
+      method: 'POST',
+      body: failing === undefined ? {} : { failing },
+    }),
 
-  // Auth
-  login: (email, password) => request('/api/auth/login', { method: 'POST', body: { email, password } }),
-  me: () => request('/api/auth/me'),
-  changePassword: (currentPassword, newPassword) =>
-    request('/api/auth/change-password', { method: 'POST', body: { currentPassword, newPassword } }),
+  // Auth (sesión con cookies HttpOnly + CSRF)
+  login: async (email, password) => {
+    const data = await request('/api/auth/login', { method: 'POST', body: { email, password } });
+    if (data?.csrfToken) setCsrfToken(data.csrfToken);
+    return data;
+  },
+  logout: async () => {
+    try {
+      return await request('/api/auth/logout', { method: 'POST' });
+    } finally {
+      setCsrfToken('');
+    }
+  },
+  me: async () => {
+    const data = await request('/api/auth/me');
+    if (data?.csrfToken) setCsrfToken(data.csrfToken);
+    return data;
+  },
+  changePassword: async (currentPassword, newPassword) => {
+    const data = await request('/api/auth/change-password', {
+      method: 'POST',
+      body: { currentPassword, newPassword },
+    });
+    if (data?.csrfToken) setCsrfToken(data.csrfToken);
+    return data;
+  },
 
   // Admin APIs
-  getAdminApis: () => request('/api/admin/apis'),
+  getAdminApis: (includeArchived = false) =>
+    request(`/api/admin/apis${includeArchived ? '?includeArchived=true' : ''}`),
   createApi: (payload) => request('/api/admin/apis', { method: 'POST', body: payload }),
   updateApi: (id, payload) => request(`/api/admin/apis/${id}`, { method: 'PUT', body: payload }),
   toggleApi: (id) => request(`/api/admin/apis/${id}/toggle`, { method: 'PATCH' }),
-  deleteApi: (id) => request(`/api/admin/apis/${id}`, { method: 'DELETE' }),
+  archiveApi: (id) => request(`/api/admin/apis/${id}/archive`, { method: 'POST' }),
+  restoreApi: (id) => request(`/api/admin/apis/${id}/restore`, { method: 'POST' }),
+  deleteApi: (id, confirmName) =>
+    request(`/api/admin/apis/${id}`, { method: 'DELETE', body: { confirmName } }),
   checkApiNow: (id) => request(`/api/admin/apis/${id}/check`, { method: 'POST' }),
   testApiConfig: (payload) => request('/api/admin/apis/test', { method: 'POST', body: payload }),
 
-  // Admin Settings & Emails
+  // Admin Settings, Emails, Health, Outbox & Backup
   getSettings: () => request('/api/admin/settings'),
   saveSettings: (payload) => request('/api/admin/settings', { method: 'PUT', body: payload }),
   sendTestEmail: (to, config) =>
     request('/api/admin/settings/test-email', { method: 'POST', body: { to, config } }),
-  getEmails: () => request('/api/admin/emails'),
+  getEmails: (limit = 100, offset = 0) =>
+    request(`/api/admin/emails?limit=${encodeURIComponent(limit)}&offset=${encodeURIComponent(offset)}`),
+  getAdminHealth: () => request('/api/admin/health'),
+  getOutbox: (limit = 50) => request(`/api/admin/outbox?limit=${encodeURIComponent(limit)}`),
+  retryOutbox: (id) => request(`/api/admin/outbox/${id}/retry`, { method: 'POST' }),
+  createBackup: () => request('/api/admin/backup', { method: 'POST' }),
 };

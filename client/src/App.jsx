@@ -2,18 +2,115 @@ import React, { useState, useEffect, lazy, Suspense } from 'react';
 import {
   Activity,
   BarChart3,
+  KeyRound,
+  Loader2,
   Lock,
   LogOut,
   Mail,
   Settings,
   ShieldCheck,
 } from 'lucide-react';
-import { api, getToken, setToken, setUnauthorizedHandler } from './api.js';
+import { api, setCsrfToken, setUnauthorizedHandler } from './api.js';
 import StatusDashboard from './components/StatusDashboard.jsx';
 const StatsReports = lazy(() => import('./components/StatsReports.jsx'));
 import AdminApis from './components/AdminApis.jsx';
 import AdminAlertsSmtp from './components/AdminAlertsSmtp.jsx';
 import LoginModal from './components/LoginModal.jsx';
+import Modal from './components/Modal.jsx';
+
+function ForcePasswordChangeModal({ user, onChanged, onLogout }) {
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+
+  async function handleSubmit(e) {
+    e.preventDefault();
+    setError('');
+    setLoading(true);
+    try {
+      const res = await api.changePassword(currentPassword, newPassword);
+      onChanged(res.user);
+    } catch (err) {
+      setError(err.message || 'No se pudo actualizar la contraseña.');
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  return (
+    <Modal onClose={() => {}} label="Cambio obligatorio de contraseña">
+      <div className="w-full max-w-md overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl">
+        <div className="border-b border-slate-100 px-6 py-4">
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-amber-50 text-amber-700">
+              <KeyRound className="h-5 w-5" />
+            </div>
+            <div>
+              <h2 className="text-base font-bold text-slate-900">Actualiza tu contraseña</h2>
+              <p className="text-xs text-slate-500">
+                Estás usando una credencial temporal ({user.email}).
+              </p>
+            </div>
+          </div>
+        </div>
+        <form onSubmit={handleSubmit} className="space-y-4 p-6">
+          {error && (
+            <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-medium text-rose-700">
+              {error}
+            </div>
+          )}
+          <div>
+            <label htmlFor="force-current-pw" className="mb-1 block text-xs font-semibold text-slate-700">
+              Contraseña temporal actual
+            </label>
+            <input
+              id="force-current-pw"
+              type="password"
+              required
+              autoComplete="current-password"
+              value={currentPassword}
+              onChange={(e) => setCurrentPassword(e.target.value)}
+              className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm outline-none focus:border-indigo-500"
+            />
+          </div>
+          <div>
+            <label htmlFor="force-new-pw" className="mb-1 block text-xs font-semibold text-slate-700">
+              Nueva contraseña (mín. 10 caracteres, mayúscula, minúscula y número)
+            </label>
+            <input
+              id="force-new-pw"
+              type="password"
+              required
+              minLength={10}
+              autoComplete="new-password"
+              value={newPassword}
+              onChange={(e) => setNewPassword(e.target.value)}
+              className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm outline-none focus:border-indigo-500"
+            />
+          </div>
+          <div className="flex items-center justify-between pt-2">
+            <button
+              type="button"
+              onClick={onLogout}
+              className="rounded-xl border border-slate-200 px-3.5 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-50"
+            >
+              Cerrar sesión
+            </button>
+            <button
+              type="submit"
+              disabled={loading}
+              className="inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-60"
+            >
+              {loading && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+              Guardar contraseña
+            </button>
+          </div>
+        </form>
+      </div>
+    </Modal>
+  );
+}
 
 export default function App() {
   const [activeTab, setActiveTab] = useState('status');
@@ -26,16 +123,18 @@ export default function App() {
       setActiveTab((prev) => (prev === 'admin-apis' || prev === 'admin-alerts' ? 'status' : prev));
     });
 
-    if (getToken()) {
-      api
-        .me()
-        .then((res) => setAdminUser(res.user))
-        .catch(() => setToken(''));
-    }
+    api
+      .me()
+      .then((res) => setAdminUser(res.user))
+      .catch(() => setCsrfToken(''));
   }, []);
 
-  function handleLogout() {
-    setToken('');
+  async function handleLogout() {
+    try {
+      await api.logout();
+    } catch {
+      // Continuar limpieza local
+    }
     setAdminUser(null);
     if (activeTab === 'admin-apis' || activeTab === 'admin-alerts') {
       setActiveTab('status');
@@ -43,17 +142,19 @@ export default function App() {
   }
 
   function handleOpenAdmin() {
-    if (adminUser) {
+    if (adminUser && !adminUser.must_change_password) {
       setActiveTab('admin-apis');
-    } else {
+    } else if (!adminUser) {
       setLoginOpen(true);
     }
   }
 
+  const canAccessAdmin = Boolean(adminUser && !adminUser.must_change_password);
+
   const tabs = [
     { id: 'status', label: 'Panel de Estado', icon: Activity },
     { id: 'stats', label: 'Estadísticas y Reportes', icon: BarChart3 },
-    ...(adminUser
+    ...(canAccessAdmin
       ? [
           { id: 'admin-apis', label: 'Administrar APIs', icon: Settings },
           { id: 'admin-alerts', label: 'Alertas y Correo', icon: Mail },
@@ -63,7 +164,9 @@ export default function App() {
 
   return (
     <div className="app-shell min-h-screen text-slate-900">
-      <a href="#main-content" className="skip-link">Saltar al contenido</a>
+      <a href="#main-content" className="skip-link">
+        Saltar al contenido
+      </a>
       {/* Navbar */}
       <header className="app-header no-print sticky top-0 z-40 border-b border-slate-200 bg-white/95 backdrop-blur-xs">
         <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6">
@@ -84,13 +187,17 @@ export default function App() {
           </button>
 
           {/* Tabs */}
-          <nav aria-label="Navegación principal" className="order-3 flex w-full items-center gap-1 overflow-x-auto pb-0.5 md:order-2 md:w-auto md:pb-0">
+          <nav
+            aria-label="Navegación principal"
+            className="order-3 flex w-full items-center gap-1 overflow-x-auto pb-0.5 md:order-2 md:w-auto md:pb-0"
+          >
             {tabs.map((tab) => {
               const Icon = tab.icon;
               const isActive = activeTab === tab.id;
               return (
                 <button
-                  key={tab.id} aria-current={isActive ? "page" : undefined}
+                  key={tab.id}
+                  aria-current={isActive ? 'page' : undefined}
                   type="button"
                   onClick={() => setActiveTab(tab.id)}
                   className={`inline-flex shrink-0 items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition ${
@@ -116,7 +223,8 @@ export default function App() {
                 </span>
                 <button
                   type="button"
-                  aria-label="Cerrar sesión" onClick={handleLogout}
+                  aria-label="Cerrar sesión"
+                  onClick={handleLogout}
                   className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-600 transition hover:bg-slate-100"
                 >
                   <LogOut className="h-3.5 w-3.5" />
@@ -140,20 +248,17 @@ export default function App() {
       {/* Content */}
       <main id="main-content" tabIndex={-1} className="app-main mx-auto max-w-7xl px-4 py-6 sm:px-6">
         <Suspense fallback={<p role="status" className="p-8">Cargando informe…</p>}>
-        {activeTab === 'status' && (
-          <StatusDashboard
-            onGoToStats={() => setActiveTab('stats')}
-            onOpenAdmin={handleOpenAdmin}
-          />
-        )}
-        {activeTab === 'stats' && <StatsReports />}
-        {activeTab === 'admin-apis' && adminUser && <AdminApis />}
-        {activeTab === 'admin-alerts' && adminUser && <AdminAlertsSmtp />}
+          {activeTab === 'status' && (
+            <StatusDashboard onGoToStats={() => setActiveTab('stats')} onOpenAdmin={handleOpenAdmin} />
+          )}
+          {activeTab === 'stats' && <StatsReports />}
+          {activeTab === 'admin-apis' && canAccessAdmin && <AdminApis />}
+          {activeTab === 'admin-alerts' && canAccessAdmin && <AdminAlertsSmtp />}
         </Suspense>
       </main>
 
       <footer className="no-print border-t border-slate-200 bg-white py-4 text-center text-[11px] text-slate-400">
-        API Pulse — Portal de monitoreo de disponibilidad, alertas por correo y estadísticas de APIs.
+        API Pulse — Portal de monitoreo sintético de disponibilidad, alertas y estadísticas de APIs.
       </footer>
 
       <LoginModal
@@ -161,9 +266,22 @@ export default function App() {
         onClose={() => setLoginOpen(false)}
         onSuccess={(user) => {
           setAdminUser(user);
-          setActiveTab('admin-apis');
+          if (!user.must_change_password) {
+            setActiveTab('admin-apis');
+          }
         }}
       />
+
+      {adminUser?.must_change_password && (
+        <ForcePasswordChangeModal
+          user={adminUser}
+          onChanged={(updatedUser) => {
+            setAdminUser(updatedUser);
+            setActiveTab('admin-apis');
+          }}
+          onLogout={handleLogout}
+        />
+      )}
     </div>
   );
 }
