@@ -1,0 +1,169 @@
+import React, { useState, useEffect, lazy, Suspense } from 'react';
+import {
+  Activity,
+  BarChart3,
+  Lock,
+  LogOut,
+  Mail,
+  Settings,
+  ShieldCheck,
+} from 'lucide-react';
+import { api, getToken, setToken, setUnauthorizedHandler } from './api.js';
+import StatusDashboard from './components/StatusDashboard.jsx';
+const StatsReports = lazy(() => import('./components/StatsReports.jsx'));
+import AdminApis from './components/AdminApis.jsx';
+import AdminAlertsSmtp from './components/AdminAlertsSmtp.jsx';
+import LoginModal from './components/LoginModal.jsx';
+
+export default function App() {
+  const [activeTab, setActiveTab] = useState('status');
+  const [adminUser, setAdminUser] = useState(null);
+  const [loginOpen, setLoginOpen] = useState(false);
+
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      setAdminUser(null);
+      setActiveTab((prev) => (prev === 'admin-apis' || prev === 'admin-alerts' ? 'status' : prev));
+    });
+
+    if (getToken()) {
+      api
+        .me()
+        .then((res) => setAdminUser(res.user))
+        .catch(() => setToken(''));
+    }
+  }, []);
+
+  function handleLogout() {
+    setToken('');
+    setAdminUser(null);
+    if (activeTab === 'admin-apis' || activeTab === 'admin-alerts') {
+      setActiveTab('status');
+    }
+  }
+
+  function handleOpenAdmin() {
+    if (adminUser) {
+      setActiveTab('admin-apis');
+    } else {
+      setLoginOpen(true);
+    }
+  }
+
+  const tabs = [
+    { id: 'status', label: 'Panel de Estado', icon: Activity },
+    { id: 'stats', label: 'Estadísticas y Reportes', icon: BarChart3 },
+    ...(adminUser
+      ? [
+          { id: 'admin-apis', label: 'Administrar APIs', icon: Settings },
+          { id: 'admin-alerts', label: 'Alertas y Correo', icon: Mail },
+        ]
+      : []),
+  ];
+
+  return (
+    <div className="app-shell min-h-screen text-slate-900">
+      <a href="#main-content" className="skip-link">Saltar al contenido</a>
+      {/* Navbar */}
+      <header className="app-header no-print sticky top-0 z-40 border-b border-slate-200 bg-white/95 backdrop-blur-xs">
+        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6">
+          {/* Logo */}
+          <button
+            type="button"
+            onClick={() => setActiveTab('status')}
+            className="brand-lockup flex items-center gap-2.5 text-left"
+          >
+            <div className="relative flex h-9 w-9 items-center justify-center rounded-xl bg-indigo-600 text-white shadow-sm">
+              <Activity className="h-5 w-5" />
+              <span className="absolute -right-0.5 -top-0.5 h-2.5 w-2.5 rounded-full border-2 border-white bg-emerald-400" />
+            </div>
+            <div>
+              <div className="text-sm font-extrabold tracking-tight text-slate-900">API Pulse</div>
+              <div className="text-[11px] font-medium text-slate-500">Monitoreo & Alertas</div>
+            </div>
+          </button>
+
+          {/* Tabs */}
+          <nav aria-label="Navegación principal" className="order-3 flex w-full items-center gap-1 overflow-x-auto pb-0.5 md:order-2 md:w-auto md:pb-0">
+            {tabs.map((tab) => {
+              const Icon = tab.icon;
+              const isActive = activeTab === tab.id;
+              return (
+                <button
+                  key={tab.id} aria-current={isActive ? "page" : undefined}
+                  type="button"
+                  onClick={() => setActiveTab(tab.id)}
+                  className={`inline-flex shrink-0 items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition ${
+                    isActive
+                      ? 'bg-indigo-50 text-indigo-700'
+                      : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                  }`}
+                >
+                  <Icon className="h-4 w-4" />
+                  {tab.label}
+                </button>
+              );
+            })}
+          </nav>
+
+          {/* Auth Controls */}
+          <div className="auth-controls order-2 flex items-center gap-2 md:order-3">
+            {adminUser ? (
+              <>
+                <span className="hidden items-center gap-1.5 rounded-full border border-emerald-200 bg-emerald-50 px-3 py-1 text-xs font-semibold text-emerald-700 sm:inline-flex">
+                  <ShieldCheck className="h-3.5 w-3.5" />
+                  {adminUser.name || 'Admin'}
+                </span>
+                <button
+                  type="button"
+                  aria-label="Cerrar sesión" onClick={handleLogout}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-600 transition hover:bg-slate-100"
+                >
+                  <LogOut className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">Salir</span>
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setLoginOpen(true)}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-slate-800"
+              >
+                <Lock className="h-3.5 w-3.5" />
+                Acceso Admin
+              </button>
+            )}
+          </div>
+        </div>
+      </header>
+
+      {/* Content */}
+      <main id="main-content" tabIndex={-1} className="app-main mx-auto max-w-7xl px-4 py-6 sm:px-6">
+        <Suspense fallback={<p role="status" className="p-8">Cargando informe…</p>}>
+        {activeTab === 'status' && (
+          <StatusDashboard
+            onGoToStats={() => setActiveTab('stats')}
+            onOpenAdmin={handleOpenAdmin}
+          />
+        )}
+        {activeTab === 'stats' && <StatsReports />}
+        {activeTab === 'admin-apis' && adminUser && <AdminApis />}
+        {activeTab === 'admin-alerts' && adminUser && <AdminAlertsSmtp />}
+        </Suspense>
+      </main>
+
+      <footer className="no-print border-t border-slate-200 bg-white py-4 text-center text-[11px] text-slate-400">
+        API Pulse — Portal de monitoreo de disponibilidad, alertas por correo y estadísticas de APIs.
+      </footer>
+
+      <LoginModal
+        open={loginOpen}
+        onClose={() => setLoginOpen(false)}
+        onSuccess={(user) => {
+          setAdminUser(user);
+          setActiveTab('admin-apis');
+        }}
+      />
+    </div>
+  );
+}
