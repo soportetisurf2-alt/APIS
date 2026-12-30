@@ -1,5 +1,44 @@
 # CHANGELOG — API Pulse
 
+## v1.3.0 — Fase 3: Operations (2026-12-30)
+
+Implementación completa de los ítems P1-06 a P1-10 sobre la rama `apis-completos`, conservando la estética minimalista sin barra lateral.
+
+### Nuevas capacidades
+- **Migración `004_phase3_operations`:** columnas de gestión en `incidents` (`severity`, `acknowledged_at`, `acknowledged_by`, `assigned_to`, `tags_json`, `cause_confidence`, `cause_summary`, `resolution_notes`, `postmortem`), `checks.in_maintenance`, `notification_outbox.{channel_id, channel_type}` y tablas `incident_events`, `maintenance_windows`, `notification_channels`, `alert_policies` y `audit_logs`.
+- **P1-06 (Ventanas de mantenimiento):** `server/maintenance.js` y `MaintenanceManager.jsx` con alcance global/grupo/API, modo `mute_alerts` (default, conserva checks) vs `suspend_checks`, exclusión explícita de SLO (`exclude_from_slo`), zona horaria y cancelación sin duplicar incidentes.
+- **P1-07 (Centro de incidentes):** `IncidentsCenter.jsx` con filtros, línea cronológica `incident_events` (automático vs usuario), reconocimiento (ack), asignación, causa (`unknown`/`probable`/`confirmed`), notas y cierre manual con justificación obligatoria y auditada.
+- **P1-08 (Alertas multicanal y políticas):** `server/notifications.js` con canales `email`/`webhook` (cifrados, enmascarados y validados por SSRF), políticas por alcance/severidad/eventos/horario silencioso (`quiet_hours_json`) y modo simulado por defecto en outbox unificado.
+- **P1-09 (RBAC y auditoría):** roles `admin`, `operator` y `viewer` aplicados en servidor (`requireAdmin`, `requireOperator`, `requireViewer`), gestión de usuarios/sesiones en UI (impide desactivar al último admin y revoca sesiones al desactivar/cambiar rol) y `audit_logs` append-only sanitizado sin secretos (`server/audit.js`).
+- **P1-10 (Reportes operativos):** comparativa automática contra periodo anterior, desglose de incidentes por severidad, tiempo excluido por mantenimiento, selector de vista **Ejecutiva / Técnica** sobre la misma fuente de cálculo y columnas actualizadas en CSV BOM.
+
+## v1.2.0 — Fase 2: Observability (2026-12-30)
+
+Implementación completa de los ítems P1-01 a P1-05 sobre la rama `apis-completos`, manteniendo intacto el diseño minimalista sin barra lateral.
+
+### Nuevas capacidades
+- **P1-01 (API Inspector):**
+  - Migración `003_phase2_observability` con columnas de metadatos (`environment`, `criticality`, `owner`, `tags_json`, `slo_target_pct`, `slo_latency_ms`, `ssl_warn_days`, `ssl_critical_days`, `last_tls_json`) y tiempos/TLS en `checks` (`timings_json`, `tls_json`, `http_version`, `redirect_count`).
+  - Instrumentación real en `server/ssrf.js` para medir `dnsMs`, `tcpMs`, `tlsMs`, `ttfbMs`, `downloadMs` y `totalMs`, más extracción del certificado TLS en HTTPS (`valid`, `subjectCN`, `issuer`, `validTo`, `daysRemaining`, `protocol`).
+  - Nuevos endpoints: `GET /api/admin/apis/:id`, `GET /api/admin/apis/:id/checks` (paginado y filtrable) y `GET /api/admin/apis/:id/diagnostics`.
+  - Nuevo componente `ApiInspector.jsx` accesible desde Dashboard, En vivo y Administración.
+- **P1-02 (Live Monitoring con SSE):**
+  - Bus de eventos en memoria `server/events.js` con buffer circular (`200` eventos) y resincronización por `Last-Event-ID`.
+  - Stream autenticado `GET /api/admin/events` (cookie HttpOnly o Bearer, sin JWT en URL, heartbeat cada 20 s).
+  - Nuevo componente `LiveMonitor.jsx` con pausa visual, filtros, búsqueda, deduplicación por ID e indicador de conexión real.
+  - Actualización en vivo del `StatusDashboard` cuando el administrador está conectado, manteniendo fallback de 15 s.
+- **P1-03 (SLO y métricas observables):**
+  - SLO configurable por API (`slo_target_pct`), cálculo de presupuesto de error restante, cobertura (%), `p50`/`p95`/`p99` excluyendo latencias nulas, valores `N/A` cuando no hay muestras, recorte exacto de incidentes al rango de reporte y disponibilidad estimada por tiempo.
+  - Columnas adicionales en exportación CSV preservando UTF-8 BOM y neutralización de fórmulas.
+- **P1-04 (Detección local de anomalías):**
+  - Nuevo módulo `server/anomaly.js` basado en mediana y MAD sobre muestras válidas excluyendo caídas y datos demo.
+  - Tabla `anomaly_events` con índice único parcial para deduplicación, racha mínima anti-picos, cooldown y resolución automática.
+  - Endpoint `GET /api/admin/anomalies` y configuración en `AdminAlertsSmtp.jsx`.
+- **P1-05 (Modo NOC y experiencia de dashboard):**
+  - Modo pantalla completa de alto contraste con reloj + zona horaria, servicios críticos afectados, disponibilidad por grupo y alertas de certificados TLS próximos a vencer.
+  - Detección explícita de `Sin datos recientes` (`isStaleData` / `stale_check_multiplier`) para nunca mostrar estado verde engañoso.
+  - Filtros extendidos por ambiente, criticidad, estado (`Sin revisar`, `Sin datos recientes`), propietario y etiquetas.
+
 ## v1.1.0 — Fase 1: Reliability & Security (2026-12-30)
 
 Implementación completa de los ítems P0-01 a P0-08 del plan maestro de mejoras, preservando el diseño minimalista sin barra lateral y los datos existentes de v1.0.0.

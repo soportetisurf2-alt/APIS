@@ -1,18 +1,25 @@
 import React, { useState, useEffect, lazy, Suspense } from 'react';
 import {
   Activity,
+  AlertTriangle,
   BarChart3,
+  CalendarClock,
   KeyRound,
   Loader2,
   Lock,
   LogOut,
   Mail,
+  Radio,
   Settings,
   ShieldCheck,
 } from 'lucide-react';
 import { api, setCsrfToken, setUnauthorizedHandler } from './api.js';
 import StatusDashboard from './components/StatusDashboard.jsx';
 const StatsReports = lazy(() => import('./components/StatsReports.jsx'));
+const ApiInspector = lazy(() => import('./components/ApiInspector.jsx'));
+const LiveMonitor = lazy(() => import('./components/LiveMonitor.jsx'));
+const IncidentsCenter = lazy(() => import('./components/IncidentsCenter.jsx'));
+const MaintenanceManager = lazy(() => import('./components/MaintenanceManager.jsx'));
 import AdminApis from './components/AdminApis.jsx';
 import AdminAlertsSmtp from './components/AdminAlertsSmtp.jsx';
 import LoginModal from './components/LoginModal.jsx';
@@ -116,11 +123,16 @@ export default function App() {
   const [activeTab, setActiveTab] = useState('status');
   const [adminUser, setAdminUser] = useState(null);
   const [loginOpen, setLoginOpen] = useState(false);
+  const [selectedApiId, setSelectedApiId] = useState(null);
+  const [inspectorReturnTab, setInspectorReturnTab] = useState('status');
 
   useEffect(() => {
     setUnauthorizedHandler(() => {
       setAdminUser(null);
-      setActiveTab((prev) => (prev === 'admin-apis' || prev === 'admin-alerts' ? 'status' : prev));
+      setSelectedApiId(null);
+      setActiveTab((prev) =>
+        ['admin-apis', 'admin-alerts', 'live', 'inspector', 'incidents', 'maintenance'].includes(prev) ? 'status' : prev
+      );
     });
 
     api
@@ -136,30 +148,45 @@ export default function App() {
       // Continuar limpieza local
     }
     setAdminUser(null);
-    if (activeTab === 'admin-apis' || activeTab === 'admin-alerts') {
+    setSelectedApiId(null);
+    if (['admin-apis', 'admin-alerts', 'live', 'inspector', 'incidents', 'maintenance'].includes(activeTab)) {
       setActiveTab('status');
     }
   }
 
+  const userRole = adminUser?.role || null;
+  const isAuthenticatedActive = Boolean(adminUser && !adminUser.must_change_password);
+  const canAccessAdmin = Boolean(isAuthenticatedActive && userRole === 'admin');
+  const canViewOperations = isAuthenticatedActive;
+  const canManageApis = Boolean(isAuthenticatedActive && (userRole === 'admin' || userRole === 'operator'));
+
+  function handleInspectApi(apiId, fromTab = activeTab) {
+    if (!canViewOperations) return;
+    setSelectedApiId(apiId);
+    setInspectorReturnTab(fromTab === 'inspector' ? 'status' : fromTab);
+    setActiveTab('inspector');
+  }
+
   function handleOpenAdmin() {
-    if (adminUser && !adminUser.must_change_password) {
+    if (canManageApis) {
       setActiveTab('admin-apis');
     } else if (!adminUser) {
       setLoginOpen(true);
     }
   }
 
-  const canAccessAdmin = Boolean(adminUser && !adminUser.must_change_password);
-
   const tabs = [
-    { id: 'status', label: 'Panel de Estado', icon: Activity },
-    { id: 'stats', label: 'Estadísticas y Reportes', icon: BarChart3 },
-    ...(canAccessAdmin
+    { id: 'status', label: 'Estado', icon: Activity },
+    { id: 'stats', label: 'Reportes', icon: BarChart3 },
+    ...(canViewOperations
       ? [
-          { id: 'admin-apis', label: 'Administrar APIs', icon: Settings },
-          { id: 'admin-alerts', label: 'Alertas y Correo', icon: Mail },
+          { id: 'live', label: 'En vivo', icon: Radio },
+          { id: 'incidents', label: 'Incidentes', icon: AlertTriangle },
+          { id: 'maintenance', label: 'Mantenimiento', icon: CalendarClock },
         ]
       : []),
+    ...(canManageApis ? [{ id: 'admin-apis', label: 'Monitores', icon: Settings }] : []),
+    ...(canAccessAdmin ? [{ id: 'admin-alerts', label: 'Configuración', icon: Mail }] : []),
   ];
 
   return (
@@ -247,12 +274,34 @@ export default function App() {
 
       {/* Content */}
       <main id="main-content" tabIndex={-1} className="app-main mx-auto max-w-7xl px-4 py-6 sm:px-6">
-        <Suspense fallback={<p role="status" className="p-8">Cargando informe…</p>}>
+        <Suspense fallback={<p role="status" className="p-8">Cargando vista…</p>}>
           {activeTab === 'status' && (
-            <StatusDashboard onGoToStats={() => setActiveTab('stats')} onOpenAdmin={handleOpenAdmin} />
+            <StatusDashboard
+              isAdmin={canViewOperations}
+              onGoToStats={() => setActiveTab('stats')}
+              onOpenAdmin={handleOpenAdmin}
+              onInspectApi={(id) => handleInspectApi(id, 'status')}
+            />
           )}
           {activeTab === 'stats' && <StatsReports />}
-          {activeTab === 'admin-apis' && canAccessAdmin && <AdminApis />}
+          {activeTab === 'live' && canViewOperations && (
+            <LiveMonitor onInspectApi={(id) => handleInspectApi(id, 'live')} />
+          )}
+          {activeTab === 'incidents' && canViewOperations && (
+            <IncidentsCenter userRole={userRole} onInspectApi={(id) => handleInspectApi(id, 'incidents')} />
+          )}
+          {activeTab === 'maintenance' && canViewOperations && (
+            <MaintenanceManager userRole={userRole} />
+          )}
+          {activeTab === 'inspector' && canViewOperations && selectedApiId && (
+            <ApiInspector
+              apiId={selectedApiId}
+              onBack={() => setActiveTab(inspectorReturnTab || 'status')}
+            />
+          )}
+          {activeTab === 'admin-apis' && canManageApis && (
+            <AdminApis userRole={userRole} onInspectApi={(id) => handleInspectApi(id, 'admin-apis')} />
+          )}
           {activeTab === 'admin-alerts' && canAccessAdmin && <AdminAlertsSmtp />}
         </Suspense>
       </main>

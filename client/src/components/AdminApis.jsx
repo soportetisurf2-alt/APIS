@@ -1,6 +1,7 @@
 import Modal from './Modal.jsx';
 import React, { useState, useEffect, useCallback } from 'react';
 import {
+  Activity,
   AlertTriangle,
   Archive,
   ArchiveRestore,
@@ -25,6 +26,11 @@ const EMPTY_FORM = {
   name: '',
   description: '',
   group_name: 'Producción',
+  environment: 'Producción',
+  criticality: 'medium',
+  owner: '',
+  tags: '',
+  slo_target_pct: 99,
   url: '',
   method: 'GET',
   auth_type: 'none',
@@ -73,6 +79,11 @@ function apiToForm(item) {
     name: item.name || '',
     description: item.description || '',
     group_name: item.group_name || 'General',
+    environment: item.environment || (item.is_demo ? 'Demo' : 'Producción'),
+    criticality: item.criticality || 'medium',
+    owner: item.owner || '',
+    tags: Array.isArray(item.tags) ? item.tags.join(', ') : '',
+    slo_target_pct: item.slo_target_pct ?? 99,
     url: item.url || '',
     method: item.method || 'GET',
     auth_type: item.auth_type || 'none',
@@ -137,6 +148,11 @@ function formToPayload(form, editingId = null) {
     name: form.name.trim(),
     description: form.description.trim(),
     group_name: form.group_name.trim() || 'General',
+    environment: form.environment?.trim() || 'Producción',
+    criticality: form.criticality || 'medium',
+    owner: form.owner?.trim() || '',
+    tags: form.tags || '',
+    slo_target_pct: Number(form.slo_target_pct) || 99,
     url: form.url.trim(),
     method: form.method,
     auth_type: form.auth_type,
@@ -161,7 +177,8 @@ function formToPayload(form, editingId = null) {
   };
 }
 
-export default function AdminApis() {
+export default function AdminApis({ userRole = 'admin', onInspectApi }) {
+  const isAdmin = userRole === 'admin';
   const [apis, setApis] = useState([]);
   const [showArchived, setShowArchived] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -412,29 +429,33 @@ export default function AdminApis() {
             Mostrar archivadas
           </label>
 
-          <button
-            type="button"
-            onClick={handleToggleMock}
-            disabled={togglingMock}
-            className={`inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-semibold transition ${
-              mockFailing
-                ? 'border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
-                : 'border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100'
-            }`}
-            title="Alterna el endpoint demo /api/mock/notifications entre HTTP 200 y HTTP 503 para probar alertas"
-          >
-            <FlaskConical className="h-3.5 w-3.5" />
-            {mockFailing ? 'Restaurar API Demo' : 'Simular Caída Demo'}
-          </button>
+          {isAdmin && (
+            <>
+              <button
+                type="button"
+                onClick={handleToggleMock}
+                disabled={togglingMock}
+                className={`inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-semibold transition ${
+                  mockFailing
+                    ? 'border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
+                    : 'border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100'
+                }`}
+                title="Alterna el endpoint demo /api/mock/notifications entre HTTP 200 y HTTP 503 para probar alertas"
+              >
+                <FlaskConical className="h-3.5 w-3.5" />
+                {mockFailing ? 'Restaurar API Demo' : 'Simular Caída Demo'}
+              </button>
 
-          <button
-            type="button"
-            onClick={openCreate}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-indigo-700"
-          >
-            <Plus className="h-4 w-4" />
-            Agregar API
-          </button>
+              <button
+                type="button"
+                onClick={openCreate}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-indigo-700"
+              >
+                <Plus className="h-4 w-4" />
+                Agregar API
+              </button>
+            </>
+          )}
         </div>
       </div>
 
@@ -539,6 +560,15 @@ export default function AdminApis() {
                             <>
                               <button
                                 type="button"
+                                onClick={() => onInspectApi && onInspectApi(item.id)}
+                                title="Inspeccionar diagnóstico"
+                                aria-label={`Inspeccionar ${item.name}`}
+                                className="rounded-lg border border-slate-200 bg-white p-1.5 text-slate-600 transition hover:bg-slate-50"
+                              >
+                                <Activity className="h-3.5 w-3.5" />
+                              </button>
+                              <button
+                                type="button"
                                 onClick={() => handleCheckNow(item)}
                                 disabled={checkingId === item.id}
                                 title="Probar ahora"
@@ -560,26 +590,30 @@ export default function AdminApis() {
                               >
                                 {item.enabled ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
                               </button>
-                              <button
-                                type="button"
-                                onClick={() => openEdit(item)}
-                                title="Editar API"
-                                aria-label={`Editar ${item.name}`}
-                                className="rounded-lg border border-slate-200 bg-white p-1.5 text-slate-600 transition hover:bg-slate-50"
-                              >
-                                <Pencil className="h-3.5 w-3.5" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => handleArchive(item)}
-                                title="Archivar (conserva histórico y reportes)"
-                                aria-label={`Archivar ${item.name}`}
-                                className="rounded-lg border border-amber-200 bg-amber-50 p-1.5 text-amber-700 transition hover:bg-amber-100"
-                              >
-                                <Archive className="h-3.5 w-3.5" />
-                              </button>
+                              {isAdmin && (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => openEdit(item)}
+                                    title="Editar API"
+                                    aria-label={`Editar ${item.name}`}
+                                    className="rounded-lg border border-slate-200 bg-white p-1.5 text-slate-600 transition hover:bg-slate-50"
+                                  >
+                                    <Pencil className="h-3.5 w-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleArchive(item)}
+                                    title="Archivar (conserva histórico y reportes)"
+                                    aria-label={`Archivar ${item.name}`}
+                                    className="rounded-lg border border-amber-200 bg-amber-50 p-1.5 text-amber-700 transition hover:bg-amber-100"
+                                  >
+                                    <Archive className="h-3.5 w-3.5" />
+                                  </button>
+                                </>
+                              )}
                             </>
-                          ) : (
+                          ) : isAdmin ? (
                             <button
                               type="button"
                               onClick={() => handleRestore(item)}
@@ -589,19 +623,21 @@ export default function AdminApis() {
                             >
                               <ArchiveRestore className="h-3.5 w-3.5" />
                             </button>
+                          ) : null}
+                          {isAdmin && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setDeleteTarget(item);
+                                setDeleteConfirmText('');
+                              }}
+                              title="Eliminar definitivamente"
+                              aria-label={`Eliminar definitivamente ${item.name}`}
+                              className="rounded-lg border border-rose-200 bg-rose-50 p-1.5 text-rose-600 transition hover:bg-rose-100"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
                           )}
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setDeleteTarget(item);
-                              setDeleteConfirmText('');
-                            }}
-                            title="Eliminar definitivamente"
-                            aria-label={`Eliminar definitivamente ${item.name}`}
-                            className="rounded-lg border border-rose-200 bg-rose-50 p-1.5 text-rose-600 transition hover:bg-rose-100"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
                         </div>
                       </td>
                     </tr>
@@ -679,6 +715,75 @@ export default function AdminApis() {
                     onChange={(e) => setForm({ ...form, description: e.target.value })}
                     placeholder="Breve descripción del servicio que atiende este endpoint"
                     className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="AdminApis-env" className="mb-1 block text-xs font-semibold text-slate-700">
+                    Ambiente
+                  </label>
+                  <input
+                    id="AdminApis-env"
+                    value={form.environment}
+                    onChange={(e) => setForm({ ...form, environment: e.target.value })}
+                    placeholder="Producción, QA, Staging..."
+                    className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs outline-none focus:border-indigo-500"
+                  />
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label htmlFor="AdminApis-crit" className="mb-1 block text-xs font-semibold text-slate-700">
+                      Criticidad
+                    </label>
+                    <select
+                      id="AdminApis-crit"
+                      value={form.criticality}
+                      onChange={(e) => setForm({ ...form, criticality: e.target.value })}
+                      className="w-full rounded-xl border border-slate-300 bg-slate-50 px-2.5 py-2 text-xs outline-none focus:border-indigo-500"
+                    >
+                      <option value="critical">Crítica</option>
+                      <option value="high">Alta</option>
+                      <option value="medium">Media</option>
+                      <option value="low">Baja</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label htmlFor="AdminApis-slo" className="mb-1 block text-xs font-semibold text-slate-700">
+                      SLO (%)
+                    </label>
+                    <input
+                      id="AdminApis-slo"
+                      type="number"
+                      step="0.1"
+                      min={50}
+                      max={100}
+                      value={form.slo_target_pct}
+                      onChange={(e) => setForm({ ...form, slo_target_pct: e.target.value })}
+                      className="w-full rounded-xl border border-slate-300 px-2.5 py-2 text-xs outline-none focus:border-indigo-500"
+                    />
+                  </div>
+                </div>
+                <div>
+                  <label htmlFor="AdminApis-owner" className="mb-1 block text-xs font-semibold text-slate-700">
+                    Propietario / Equipo
+                  </label>
+                  <input
+                    id="AdminApis-owner"
+                    value={form.owner}
+                    onChange={(e) => setForm({ ...form, owner: e.target.value })}
+                    placeholder="Ej. Equipo Pagos"
+                    className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs outline-none focus:border-indigo-500"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="AdminApis-tags" className="mb-1 block text-xs font-semibold text-slate-700">
+                    Etiquetas (comas)
+                  </label>
+                  <input
+                    id="AdminApis-tags"
+                    value={form.tags}
+                    onChange={(e) => setForm({ ...form, tags: e.target.value })}
+                    placeholder="core, pagos, v2"
+                    className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs outline-none focus:border-indigo-500"
                   />
                 </div>
                 <div className="sm:col-span-2">

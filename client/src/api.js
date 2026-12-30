@@ -169,4 +169,63 @@ export const api = {
   getOutbox: (limit = 50) => request(`/api/admin/outbox?limit=${encodeURIComponent(limit)}`),
   retryOutbox: (id) => request(`/api/admin/outbox/${id}/retry`, { method: 'POST' }),
   createBackup: () => request('/api/admin/backup', { method: 'POST' }),
+
+  // Fase 2: API Inspector & Anomalías
+  getApiDetail: (id) => request(`/api/admin/apis/${id}`),
+  getApiChecks: (id, params) => {
+    const qs = new URLSearchParams();
+    Object.entries(params || {}).forEach(([k, v]) => {
+      if (v !== undefined && v !== null && v !== '') qs.set(k, v);
+    });
+    return request(`/api/admin/apis/${id}/checks?${qs.toString()}`);
+  },
+  getApiDiagnostics: (id, range = '24h') =>
+    request(`/api/admin/apis/${id}/diagnostics?range=${encodeURIComponent(range)}`),
+  getAnomalies: (params) => {
+    const qs = new URLSearchParams();
+    Object.entries(params || {}).forEach(([k, v]) => {
+      if (v !== undefined && v !== null && v !== '') qs.set(k, v);
+    });
+    return request(`/api/admin/anomalies?${qs.toString()}`);
+  },
+
+  // Fase 3: Incidentes, Mantenimiento, Canales, Políticas, Usuarios y Auditoría
+  getIncidents: (params) => {
+    const qs = new URLSearchParams();
+    Object.entries(params || {}).forEach(([k, v]) => {
+      if (v !== undefined && v !== null && v !== '') qs.set(k, v);
+    });
+    return request(`/api/admin/incidents?${qs.toString()}`);
+  },
+  getIncidentDetail: (id) => request(`/api/admin/incidents/${id}`),
+  updateIncident: (id, payload) => request(`/api/admin/incidents/${id}`, { method: 'PATCH', body: payload }),
+  addIncidentNote: (id, message) => request(`/api/admin/incidents/${id}/notes`, { method: 'POST', body: { message } }),
+
+  getMaintenance: () => request('/api/admin/maintenance'),
+  createMaintenance: (payload) => request('/api/admin/maintenance', { method: 'POST', body: payload }),
+  updateMaintenance: (id, payload) => request(`/api/admin/maintenance/${id}`, { method: 'PATCH', body: payload }),
+
+  getChannels: () => request('/api/admin/channels'),
+  createChannel: (payload) => request('/api/admin/channels', { method: 'POST', body: payload }),
+  updateChannel: (id, payload) => request(`/api/admin/channels/${id}`, { method: 'PUT', body: payload }),
+  deleteChannel: (id) => request(`/api/admin/channels/${id}`, { method: 'DELETE' }),
+  testChannel: (id) => request(`/api/admin/channels/${id}/test`, { method: 'POST' }),
+
+  getAlertPolicies: () => request('/api/admin/alert-policies'),
+  createAlertPolicy: (payload) => request('/api/admin/alert-policies', { method: 'POST', body: payload }),
+  updateAlertPolicy: (id, payload) => request(`/api/admin/alert-policies/${id}`, { method: 'PATCH', body: payload }),
+  deleteAlertPolicy: (id) => request(`/api/admin/alert-policies/${id}`, { method: 'DELETE' }),
+
+  getUsers: () => request('/api/admin/users'),
+  createUser: (payload) => request('/api/admin/users', { method: 'POST', body: payload }),
+  updateUser: (id, payload) => request(`/api/admin/users/${id}`, { method: 'PATCH', body: payload }),
+  revokeUserSessions: (id) => request(`/api/admin/users/${id}/revoke-sessions`, { method: 'POST' }),
+
+  getAuditLogs: (params) => {
+    const qs = new URLSearchParams();
+    Object.entries(params || {}).forEach(([k, v]) => {
+      if (v !== undefined && v !== null && v !== '') qs.set(k, v);
+    });
+    return request(`/api/admin/audit?${qs.toString()}`);
+  },
 };

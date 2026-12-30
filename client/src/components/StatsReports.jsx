@@ -42,6 +42,7 @@ export default function StatsReports() {
   const [toCustom, setToCustom] = useState(() => toLocalInputValue(new Date()));
   const [apiId, setApiId] = useState('all');
   const [group, setGroup] = useState('all');
+  const [reportMode, setReportMode] = useState('executive');
   const [allApis, setAllApis] = useState([]);
 
   const [stats, setStats] = useState(null);
@@ -142,6 +143,24 @@ export default function StatsReports() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex rounded-xl border border-slate-200 bg-slate-100 p-0.5 text-xs">
+              <button
+                type="button"
+                aria-pressed={reportMode === 'executive'}
+                onClick={() => setReportMode('executive')}
+                className={`rounded-lg px-3 py-1.5 font-semibold ${reportMode === 'executive' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'}`}
+              >
+                Ejecutivo
+              </button>
+              <button
+                type="button"
+                aria-pressed={reportMode === 'technical'}
+                onClick={() => setReportMode('technical')}
+                className={`rounded-lg px-3 py-1.5 font-semibold ${reportMode === 'technical' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'}`}
+              >
+                Técnico
+              </button>
+            </div>
             <button
               type="button"
               onClick={loadStats}
@@ -297,6 +316,11 @@ export default function StatsReports() {
                 </div>
                 <div className="mt-1 text-[11px] text-slate-500">
                   {stats.summary.upChecks + stats.summary.degradedChecks} exitosas
+                  {stats.summary.comparison?.uptimeDeltaPct != null && (
+                    <span className={`ml-1 font-semibold ${stats.summary.comparison.uptimeDeltaPct >= 0 ? 'text-emerald-700' : 'text-rose-600'}`}>
+                      ({stats.summary.comparison.uptimeDeltaPct >= 0 ? '+' : ''}{stats.summary.comparison.uptimeDeltaPct}% vs ant.)
+                    </span>
+                  )}
                 </div>
               </div>
 
@@ -338,11 +362,19 @@ export default function StatsReports() {
                   <Timer className="h-4 w-4 text-amber-500" />
                 </div>
                 <div className="mt-2 text-2xl font-extrabold text-slate-900 tabular-nums">
-                  {stats.summary.avgLatencyMs}
-                  <span className="ml-1 text-xs font-semibold text-slate-400">ms</span>
+                  {stats.summary.avgLatencyMsNullable !== null ? (
+                    <>
+                      {stats.summary.avgLatencyMs}
+                      <span className="ml-1 text-xs font-semibold text-slate-400">ms</span>
+                    </>
+                  ) : (
+                    'N/A'
+                  )}
                 </div>
                 <div className="mt-1 text-[11px] text-slate-500 tabular-nums">
-                  P95: {stats.summary.p95LatencyMs} ms • P99: {stats.summary.p99LatencyMs} ms
+                  P50: {stats.summary.p50LatencyMs != null ? `${stats.summary.p50LatencyMs} ms` : 'N/A'} • P95:{' '}
+                  {stats.summary.p95LatencyMsNullable != null ? `${stats.summary.p95LatencyMs} ms` : 'N/A'} • P99:{' '}
+                  {stats.summary.p99LatencyMsNullable != null ? `${stats.summary.p99LatencyMs} ms` : 'N/A'}
                 </div>
               </div>
 
@@ -355,12 +387,20 @@ export default function StatsReports() {
                   {stats.summary.totalIncidents}
                 </div>
                 <div className="mt-1 text-[11px] text-slate-500">
-                  MTTR: {stats.summary.mttrSeconds ? formatDuration(stats.summary.mttrSeconds) : '—'}
+                  MTTR: {stats.summary.mttrSeconds ? formatDuration(stats.summary.mttrSeconds) : 'N/A'} • Crít/May/Men:{' '}
+                  {stats.summary.incidentsBySeverity
+                    ? `${stats.summary.incidentsBySeverity.critical}/${stats.summary.incidentsBySeverity.major}/${stats.summary.incidentsBySeverity.minor}`
+                    : '0/0/0'}
                 </div>
+                {(stats.summary.totalMaintenanceSeconds || 0) > 0 && (
+                  <div className="mt-0.5 text-[10px] text-slate-400">
+                    Mant. excluido: {formatDuration(stats.summary.totalMaintenanceSeconds)}
+                  </div>
+                )}
               </div>
             </div>
 
-            {/* Gráfica 1: Disponibilidad y Tasa de Errores */}
+            {/* Gráfica 1: Disponibilidad y Tasa de Errores (en vista ejecutiva y técnica) */}
             <div className="print-card rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
               <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
                 <div>
@@ -407,7 +447,8 @@ export default function StatsReports() {
               </div>
             </div>
 
-            {/* Gráficas 2 y 3 */}
+            {/* Gráficas 2 y 3 (detalle técnico) */}
+            {reportMode === 'technical' && (
             <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
               <div className="print-card rounded-2xl border border-slate-200 bg-white p-5 shadow-xs lg:col-span-2">
                 <h2 className="mb-1 text-sm font-bold text-slate-900">Latencia Promedio y P95 (ms)</h2>
@@ -474,6 +515,7 @@ export default function StatsReports() {
                 </div>
               </div>
             </div>
+            )}
 
             {/* Tabla SLA por API */}
             <div className="print-card overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xs">
@@ -486,11 +528,11 @@ export default function StatsReports() {
                   <thead className="border-b border-slate-100 bg-slate-50 text-[11px] font-semibold uppercase tracking-wide text-slate-500">
                     <tr>
                       <th className="px-4 py-3">API</th>
-                      <th className="px-4 py-3">Grupo</th>
-                      <th className="px-4 py-3 text-right">Uptime</th>
-                      <th className="px-4 py-3 text-right">Revisiones</th>
-                      <th className="px-4 py-3 text-right">Errores</th>
-                      <th className="px-4 py-3 text-right">Lat. Prom / P95</th>
+                      <th className="px-4 py-3">Grupo / Amb.</th>
+                      <th className="px-4 py-3 text-right">Uptime (SLO)</th>
+                      <th className="px-4 py-3 text-right">Presup. error</th>
+                      <th className="px-4 py-3 text-right">Cobertura</th>
+                      <th className="px-4 py-3 text-right">P50 / P95</th>
                       <th className="px-4 py-3 text-right">Tiempo caído</th>
                       <th className="px-4 py-3 text-center">SLA</th>
                     </tr>
@@ -505,20 +547,26 @@ export default function StatsReports() {
                             <span className="max-w-[230px] truncate font-mono">{row.url}</span>
                           </div>
                         </td>
-                        <td className="px-4 py-3 text-slate-600">{row.group_name}</td>
-                        <td className="px-4 py-3 text-right font-bold text-slate-900 tabular-nums">
-                          {row.totalChecks > 0 ? `${row.uptimePct.toFixed(2)}%` : '—'}
+                        <td className="px-4 py-3 text-slate-600">
+                          <div>{row.group_name}</div>
+                          <div className="text-[11px] text-slate-400">{row.environment}</div>
                         </td>
-                        <td className="px-4 py-3 text-right text-slate-700 tabular-nums">{row.totalChecks}</td>
-                        <td
-                          className={`px-4 py-3 text-right font-semibold tabular-nums ${
-                            row.downChecks > 0 ? 'text-rose-600' : 'text-slate-500'
-                          }`}
-                        >
-                          {row.downChecks} ({row.errorRatePct.toFixed(1)}%)
+                        <td className="px-4 py-3 text-right tabular-nums">
+                          <div className="font-bold text-slate-900">
+                            {row.uptimePctNullable != null ? `${row.uptimePctNullable.toFixed(2)}%` : 'N/A'}
+                          </div>
+                          <div className="text-[11px] text-slate-400">Obj. {row.sloTargetPct ?? 99}%</div>
                         </td>
                         <td className="px-4 py-3 text-right text-slate-700 tabular-nums">
-                          {row.avgLatencyMs} / {row.p95LatencyMs} ms
+                          {row.errorBudgetRemainingPct != null ? `${row.errorBudgetRemainingPct.toFixed(1)}%` : 'N/A'}
+                        </td>
+                        <td className="px-4 py-3 text-right text-slate-700 tabular-nums">
+                          <div>{row.coveragePct != null ? `${row.coveragePct.toFixed(1)}%` : 'N/A'}</div>
+                          <div className="text-[11px] text-slate-400">{row.totalChecks} rev.</div>
+                        </td>
+                        <td className="px-4 py-3 text-right text-slate-700 tabular-nums">
+                          {row.p50LatencyMs != null ? row.p50LatencyMs : 'N/A'} /{' '}
+                          {row.p95LatencyMs != null ? `${row.p95LatencyMs} ms` : 'N/A'}
                         </td>
                         <td className="px-4 py-3 text-right text-slate-600 tabular-nums">
                           {row.downtimeSeconds > 0 ? formatDuration(row.downtimeSeconds) : '0s'}

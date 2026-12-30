@@ -393,6 +393,192 @@ const MIGRATIONS = [
       }
     },
   },
+  {
+    version: 3,
+    name: '003_phase2_observability',
+    up(conn) {
+      // apis: metadatos de observabilidad, SLO y TLS
+      addColumnIfMissing(conn, 'apis', 'environment', "TEXT NOT NULL DEFAULT 'Producción'");
+      addColumnIfMissing(conn, 'apis', 'criticality', "TEXT NOT NULL DEFAULT 'medium'");
+      addColumnIfMissing(conn, 'apis', 'owner', "TEXT NOT NULL DEFAULT ''");
+      addColumnIfMissing(conn, 'apis', 'tags_json', "TEXT NOT NULL DEFAULT '[]'");
+      addColumnIfMissing(conn, 'apis', 'slo_target_pct', 'REAL NOT NULL DEFAULT 99.0');
+      addColumnIfMissing(conn, 'apis', 'slo_latency_ms', 'INTEGER');
+      addColumnIfMissing(conn, 'apis', 'ssl_warn_days', 'INTEGER NOT NULL DEFAULT 30');
+      addColumnIfMissing(conn, 'apis', 'ssl_critical_days', 'INTEGER NOT NULL DEFAULT 7');
+      addColumnIfMissing(conn, 'apis', 'last_tls_json', "TEXT DEFAULT ''");
+
+      // checks: tiempos medidos, TLS, versión HTTP y redirecciones
+      addColumnIfMissing(conn, 'checks', 'timings_json', "TEXT DEFAULT ''");
+      addColumnIfMissing(conn, 'checks', 'tls_json', "TEXT DEFAULT ''");
+      addColumnIfMissing(conn, 'checks', 'http_version', "TEXT DEFAULT ''");
+      addColumnIfMissing(conn, 'checks', 'redirect_count', 'INTEGER NOT NULL DEFAULT 0');
+
+      // Tabla de anomalías estadísticas locales (mediana + MAD)
+      conn.exec(`
+        CREATE TABLE IF NOT EXISTS anomaly_events (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          api_id INTEGER NOT NULL,
+          metric TEXT NOT NULL DEFAULT 'latency_ms',
+          status TEXT NOT NULL DEFAULT 'open',
+          severity TEXT NOT NULL DEFAULT 'warning',
+          baseline_median_ms REAL NOT NULL,
+          baseline_mad_ms REAL NOT NULL,
+          observed_ms REAL NOT NULL,
+          deviation_score REAL NOT NULL,
+          sample_count INTEGER NOT NULL,
+          window_hours INTEGER NOT NULL DEFAULT 24,
+          rule_explanation TEXT NOT NULL DEFAULT '',
+          consecutive_hits INTEGER NOT NULL DEFAULT 1,
+          started_at TEXT NOT NULL,
+          resolved_at TEXT,
+          last_observed_at TEXT NOT NULL,
+          FOREIGN KEY (api_id) REFERENCES apis(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_anomaly_api_status
+          ON anomaly_events(api_id, status, started_at);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_anomaly_one_open_per_api_metric
+          ON anomaly_events(api_id, metric) WHERE status = 'open';
+      `);
+
+      // Marcar ambiente Demo en APIs demo existentes
+      conn.exec(`
+        UPDATE apis
+        SET environment = 'Demo'
+        WHERE is_demo = 1 AND (environment = 'Producción' OR environment = '');
+      `);
+
+      // Settings de anomalías y frescura
+      const insertIgnore = conn.prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)');
+      const phase2Settings = {
+        anomaly_enabled: 'true',
+        anomaly_window_hours: '24',
+        anomaly_min_samples: '15',
+        anomaly_z_threshold: '3.5',
+        anomaly_min_delta_ms: '150',
+        anomaly_consecutive_required: '3',
+        anomaly_cooldown_minutes: '30',
+        stale_check_multiplier: '3',
+      };
+      for (const [k, v] of Object.entries(phase2Settings)) {
+        insertIgnore.run(k, v);
+      }
+    },
+  },
+  {
+    version: 4,
+    name: '004_phase3_operations',
+    up(conn) {
+      // incidents: centro de incidentes
+      addColumnIfMissing(conn, 'incidents', 'severity', "TEXT NOT NULL DEFAULT 'major'");
+      addColumnIfMissing(conn, 'incidents', 'acknowledged_at', 'TEXT');
+      addColumnIfMissing(conn, 'incidents', 'acknowledged_by', 'TEXT');
+      addColumnIfMissing(conn, 'incidents', 'assigned_to', "TEXT NOT NULL DEFAULT ''");
+      addColumnIfMissing(conn, 'incidents', 'tags_json', "TEXT NOT NULL DEFAULT '[]'");
+      addColumnIfMissing(conn, 'incidents', 'cause_confidence', "TEXT NOT NULL DEFAULT 'unknown'");
+      addColumnIfMissing(conn, 'incidents', 'cause_summary', "TEXT NOT NULL DEFAULT ''");
+      addColumnIfMissing(conn, 'incidents', 'resolution_notes', "TEXT NOT NULL DEFAULT ''");
+      addColumnIfMissing(conn, 'incidents', 'postmortem', "TEXT NOT NULL DEFAULT ''");
+
+      // checks: indicador de mantenimiento activo
+      addColumnIfMissing(conn, 'checks', 'in_maintenance', 'INTEGER NOT NULL DEFAULT 0');
+
+      // notification_outbox: soporte multicanal
+      addColumnIfMissing(conn, 'notification_outbox', 'channel_id', 'INTEGER');
+      addColumnIfMissing(conn, 'notification_outbox', 'channel_type', "TEXT NOT NULL DEFAULT 'email'");
+
+      conn.exec(`
+        CREATE TABLE IF NOT EXISTS incident_events (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          incident_id INTEGER NOT NULL,
+          event_type TEXT NOT NULL,
+          actor_type TEXT NOT NULL DEFAULT 'system',
+          actor_user_id INTEGER,
+          actor_name TEXT DEFAULT 'Sistema',
+          message TEXT NOT NULL DEFAULT '',
+          metadata_json TEXT NOT NULL DEFAULT '{}',
+          created_at TEXT NOT NULL,
+          FOREIGN KEY (incident_id) REFERENCES incidents(id) ON DELETE CASCADE,
+          FOREIGN KEY (actor_user_id) REFERENCES users(id) ON DELETE SET NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_incident_events_inc
+          ON incident_events(incident_id, created_at);
+
+        CREATE TABLE IF NOT EXISTS maintenance_windows (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          title TEXT NOT NULL,
+          reason TEXT DEFAULT '',
+          owner TEXT DEFAULT '',
+          scope_type TEXT NOT NULL DEFAULT 'api',
+          api_id INTEGER,
+          group_name TEXT DEFAULT '',
+          starts_at TEXT NOT NULL,
+          ends_at TEXT NOT NULL,
+          timezone TEXT NOT NULL DEFAULT 'America/Mexico_City',
+          mode TEXT NOT NULL DEFAULT 'mute_alerts',
+          exclude_from_slo INTEGER NOT NULL DEFAULT 0,
+          status TEXT NOT NULL DEFAULT 'scheduled',
+          created_by TEXT DEFAULT '',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY (api_id) REFERENCES apis(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_maint_window_time
+          ON maintenance_windows(status, starts_at, ends_at);
+
+        CREATE TABLE IF NOT EXISTS notification_channels (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          name TEXT NOT NULL,
+          channel_type TEXT NOT NULL DEFAULT 'webhook',
+          config_json TEXT NOT NULL DEFAULT '{}',
+          delivery_mode TEXT NOT NULL DEFAULT 'simulated',
+          enabled INTEGER NOT NULL DEFAULT 1,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS alert_policies (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          name TEXT NOT NULL,
+          scope_type TEXT NOT NULL DEFAULT 'all',
+          api_id INTEGER,
+          group_name TEXT DEFAULT '',
+          min_severity TEXT NOT NULL DEFAULT 'minor',
+          events_json TEXT NOT NULL DEFAULT '["down","recovery","partial_recovery"]',
+          channel_id INTEGER NOT NULL,
+          cooldown_minutes INTEGER NOT NULL DEFAULT 15,
+          quiet_hours_json TEXT NOT NULL DEFAULT '{}',
+          enabled INTEGER NOT NULL DEFAULT 1,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY (api_id) REFERENCES apis(id) ON DELETE CASCADE,
+          FOREIGN KEY (channel_id) REFERENCES notification_channels(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_alert_policies_enabled
+          ON alert_policies(enabled, scope_type);
+
+        CREATE TABLE IF NOT EXISTS audit_logs (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          actor_user_id INTEGER,
+          actor_email TEXT DEFAULT '',
+          actor_role TEXT DEFAULT '',
+          action TEXT NOT NULL,
+          entity_type TEXT NOT NULL,
+          entity_id TEXT DEFAULT '',
+          result TEXT NOT NULL DEFAULT 'ok',
+          ip_address TEXT DEFAULT '',
+          before_json TEXT DEFAULT '',
+          after_json TEXT DEFAULT '',
+          created_at TEXT NOT NULL,
+          FOREIGN KEY (actor_user_id) REFERENCES users(id) ON DELETE SET NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_audit_logs_time
+          ON audit_logs(created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_audit_logs_actor_entity
+          ON audit_logs(actor_user_id, entity_type, created_at DESC);
+      `);
+    },
+  },
 ];
 
 function runMigrations(conn) {
@@ -569,6 +755,14 @@ function seedDefaults(port) {
     public_hide_private_urls: 'true',
     timezone: 'America/Mexico_City',
     ssrf_allowlist: '',
+    anomaly_enabled: 'true',
+    anomaly_window_hours: '24',
+    anomaly_min_samples: '15',
+    anomaly_z_threshold: '3.5',
+    anomaly_min_delta_ms: '150',
+    anomaly_consecutive_required: '3',
+    anomaly_cooldown_minutes: '30',
+    stale_check_multiplier: '3',
     jwt_secret: crypto.randomBytes(32).toString('hex'),
   };
   withTransaction(() => {

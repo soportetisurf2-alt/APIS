@@ -4,6 +4,9 @@ import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { getDb, getSetting, toPlain } from './db.js';
 import { createRateLimiter } from './rateLimit.js';
+import { recordAudit } from './audit.js';
+
+export const ALLOWED_ROLES = new Set(['admin', 'operator', 'viewer']);
 
 const SESSION_COOKIE = 'apipulse_session';
 const CSRF_COOKIE = 'apipulse_csrf';
@@ -268,20 +271,35 @@ export function requireAuth(req, res, next) {
   return next();
 }
 
-export function requireAdmin(req, res, next) {
-  return requireAuth(req, res, () => {
-    if (req.user.role !== 'admin') {
-      return res.status(403).json({ error: 'Permisos insuficientes para realizar esta acción.' });
-    }
-    if (req.user.must_change_password) {
-      return res.status(403).json({
-        error: 'Debes cambiar tu contraseña temporal antes de administrar el sistema.',
-        code: 'PASSWORD_CHANGE_REQUIRED',
-      });
-    }
-    return next();
-  });
+export function requireRole(...allowedRoles) {
+  const allowed = new Set(allowedRoles);
+  return (req, res, next) => {
+    return requireAuth(req, res, () => {
+      if (req.user.must_change_password) {
+        return res.status(403).json({
+          error: 'Debes cambiar tu contraseña temporal antes de continuar.',
+          code: 'PASSWORD_CHANGE_REQUIRED',
+        });
+      }
+      if (!allowed.has(req.user.role)) {
+        recordAudit({
+          req,
+          action: 'rbac.denied',
+          entityType: 'route',
+          entityId: `${req.method} ${req.originalUrl || req.url}`,
+          result: 'denied',
+          after: { requiredRoles: Array.from(allowed), userRole: req.user.role },
+        });
+        return res.status(403).json({ error: 'Permisos insuficientes para realizar esta acción.' });
+      }
+      return next();
+    });
+  };
 }
+
+export const requireAdmin = requireRole('admin');
+export const requireOperator = requireRole('admin', 'operator');
+export const requireViewer = requireRole('admin', 'operator', 'viewer');
 
 function getIdentityKey(req, cleanEmail) {
   const ip = String(req.ip || req.socket?.remoteAddress || 'unknown');

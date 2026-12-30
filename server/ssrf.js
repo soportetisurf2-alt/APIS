@@ -323,6 +323,7 @@ export async function resolveAndValidateTarget(rawUrl, options = {}) {
       port,
       address: host === '::1' ? '::1' : '127.0.0.1',
       family: host === '::1' ? 6 : 4,
+      dnsMs: null,
     };
   }
 
@@ -334,10 +335,12 @@ export async function resolveAndValidateTarget(rawUrl, options = {}) {
       port,
       address: literal,
       family: net.isIP(literal),
+      dnsMs: null,
     };
   }
 
   let addresses;
+  const dnsStart = performance.now();
   try {
     addresses = await dns.promises.lookup(host, { all: true, verbatim: true });
   } catch (err) {
@@ -345,6 +348,7 @@ export async function resolveAndValidateTarget(rawUrl, options = {}) {
     e.errorCategory = 'dns';
     throw e;
   }
+  const dnsMs = Math.round((performance.now() - dnsStart) * 100) / 100;
 
   if (!addresses || addresses.length === 0) {
     const e = new Error(`La resolución DNS para "${host}" no devolvió direcciones.`);
@@ -370,6 +374,7 @@ export async function resolveAndValidateTarget(rawUrl, options = {}) {
     port,
     address: normalizeIp(addresses[0].address),
     family: addresses[0].family || net.isIP(normalizeIp(addresses[0].address)) || 4,
+    dnsMs,
   };
 }
 
@@ -449,6 +454,47 @@ function stripSensitiveHeadersForRedirect(headers, sensitiveHeaderNames = []) {
   return next;
 }
 
+function extractTlsCertificate(socket) {
+  try {
+    if (!socket || typeof socket.getPeerCertificate !== 'function') {
+      return { applicable: true, valid: Boolean(socket?.authorized), error: 'No se pudo inspeccionar el certificado.' };
+    }
+    const cert = socket.getPeerCertificate(false);
+    if (!cert || Object.keys(cert).length === 0) {
+      return {
+        applicable: true,
+        valid: Boolean(socket.authorized),
+        error: socket.authorizationError ? String(socket.authorizationError) : 'Certificado no disponible.',
+      };
+    }
+    const validTo = cert.valid_to ? new Date(cert.valid_to) : null;
+    const validFrom = cert.valid_from ? new Date(cert.valid_from) : null;
+    const daysRemaining =
+      validTo && !Number.isNaN(validTo.getTime())
+        ? Math.floor((validTo.getTime() - Date.now()) / 86_400_000)
+        : null;
+
+    return {
+      applicable: true,
+      valid: Boolean(socket.authorized),
+      subjectCN: cert.subject?.CN || '',
+      issuer: cert.issuer?.CN || cert.issuer?.O || '',
+      validFrom: validFrom && !Number.isNaN(validFrom.getTime()) ? validFrom.toISOString() : null,
+      validTo: validTo && !Number.isNaN(validTo.getTime()) ? validTo.toISOString() : null,
+      daysRemaining,
+      protocol: typeof socket.getProtocol === 'function' ? socket.getProtocol() || '' : '',
+      error: socket.authorized ? null : socket.authorizationError ? String(socket.authorizationError) : null,
+    };
+  } catch (err) {
+    return { applicable: true, valid: false, error: err?.message || 'Error leyendo certificado TLS.' };
+  }
+}
+
+function roundMs(val) {
+  if (val === null || val === undefined || !Number.isFinite(val)) return null;
+  return Math.max(0, Math.round(val * 100) / 100);
+}
+
 function performSingleHop({ target, method, headers, body, timeoutMs, maxResponseBytes }) {
   return new Promise((resolve, reject) => {
     const { parsed, address, family, port } = target;
@@ -461,6 +507,14 @@ function performSingleHop({ target, method, headers, body, timeoutMs, maxRespons
     let totalBytes = 0;
     const chunks = [];
     const reqHeaders = { ...headers };
+
+    const hopStart = performance.now();
+    let socketStart = hopStart;
+    let connectAt = null;
+    let secureConnectAt = null;
+    let responseAt = null;
+    let reusedConnection = false;
+    let tlsInfo = isHttps ? { applicable: true, valid: false, error: null } : { applicable: false };
 
     const bodyBuffer =
       body !== undefined && body !== null && body !== '' && !['GET', 'HEAD'].includes(method)
@@ -502,17 +556,63 @@ function performSingleHop({ target, method, headers, body, timeoutMs, maxRespons
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      if (err) reject(err);
-      else resolve(result);
+      if (err) {
+        if (isHttps && classifyNetworkError(err) === 'tls' && !err.tlsInfo) {
+          err.tlsInfo = { applicable: true, valid: false, error: err.message };
+        }
+        reject(err);
+      } else {
+        resolve(result);
+      }
+    };
+
+    const buildTimings = (endAt) => {
+      const tcpMs = reusedConnection ? 0 : connectAt !== null ? roundMs(connectAt - socketStart) : null;
+      const tlsMs = isHttps
+        ? reusedConnection
+          ? 0
+          : secureConnectAt !== null && connectAt !== null
+            ? roundMs(secureConnectAt - connectAt)
+            : null
+        : null;
+      const handshakeEnd = reusedConnection ? socketStart : secureConnectAt ?? connectAt ?? socketStart;
+      const ttfbMs = responseAt !== null ? roundMs(responseAt - handshakeEnd) : null;
+      const downloadMs = responseAt !== null ? roundMs(endAt - responseAt) : null;
+      return {
+        dnsMs: target.dnsMs !== undefined ? roundMs(target.dnsMs) : null,
+        tcpMs,
+        tlsMs,
+        ttfbMs,
+        downloadMs,
+        totalMs: roundMs(endAt - hopStart),
+        reusedConnection,
+      };
     };
 
     const req = transport.request(reqOptions, (res) => {
+      responseAt = performance.now();
       const statusCode = res.statusCode || 0;
       const responseHeaders = res.headers || {};
+      const httpVersion = res.httpVersion || '';
+
+      if (isHttps && reusedConnection && res.socket) {
+        tlsInfo = extractTlsCertificate(res.socket);
+      }
 
       if (method === 'HEAD') {
         res.resume();
-        res.on('end', () => done(null, { statusCode, headers: responseHeaders, bodyText: '', responseBytes: 0 }));
+        res.on('end', () => {
+          const endAt = performance.now();
+          done(null, {
+            statusCode,
+            headers: responseHeaders,
+            bodyText: '',
+            responseBytes: 0,
+            httpVersion,
+            timings: buildTimings(endAt),
+            tls: tlsInfo,
+          });
+        });
         res.on('error', (err) => {
           err.errorCategory = classifyNetworkError(err);
           done(err);
@@ -534,14 +634,39 @@ function performSingleHop({ target, method, headers, body, timeoutMs, maxRespons
       });
 
       res.on('end', () => {
+        const endAt = performance.now();
         const bodyText = Buffer.concat(chunks).toString('utf8');
-        done(null, { statusCode, headers: responseHeaders, bodyText, responseBytes: totalBytes });
+        done(null, {
+          statusCode,
+          headers: responseHeaders,
+          bodyText,
+          responseBytes: totalBytes,
+          httpVersion,
+          timings: buildTimings(endAt),
+          tls: tlsInfo,
+        });
       });
 
       res.on('error', (err) => {
         err.errorCategory = classifyNetworkError(err);
         done(err);
       });
+    });
+
+    req.on('socket', (socket) => {
+      socketStart = performance.now();
+      reusedConnection = Boolean(socket.reusedSocket);
+      if (!reusedConnection) {
+        socket.once('connect', () => {
+          connectAt = performance.now();
+        });
+        if (isHttps) {
+          socket.once('secureConnect', () => {
+            secureConnectAt = performance.now();
+            tlsInfo = extractTlsCertificate(socket);
+          });
+        }
+      }
     });
 
     const timer = setTimeout(() => {
@@ -646,6 +771,9 @@ export async function executeSafeHttpRequest({
       headers: hop.headers,
       bodyText: hop.bodyText,
       responseBytes: hop.responseBytes,
+      httpVersion: hop.httpVersion || '',
+      timings: hop.timings ? { ...hop.timings, totalMs: roundMs(hop.timings.totalMs ?? durationMs) } : null,
+      tls: hop.tls || { applicable: target.parsed.protocol === 'https:' },
       finalUrl: currentUrl,
       redirectCount,
       durationMs,

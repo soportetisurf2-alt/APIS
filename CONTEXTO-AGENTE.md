@@ -1,6 +1,6 @@
 # API Pulse — Contexto Técnico para Agente
 
-Documento de referencia con la arquitectura, lógica de monitoreo, modelo de datos, superficie REST y reglas de seguridad de **API Pulse (`v1.1.0` — Fase 1 Reliability & Security completada)**.
+Documento de referencia con la arquitectura, lógica de monitoreo, modelo de datos, superficie REST y reglas de seguridad de **API Pulse (`v1.3.0` — Fases 1, 2 y 3 completadas)**.
 
 ---
 
@@ -29,7 +29,12 @@ Documento de referencia con la arquitectura, lógica de monitoreo, modelo de dat
 | `server/rateLimit.js` | Limitador de tasa en memoria con `Retry-After` y limpieza periódica. |
 | `server/backup.js` | Respaldo consistente WAL-safe (`VACUUM INTO`) y verificación (`PRAGMA integrity_check` + `foreign_key_check`), utilizable por CLI (`npm run backup`) o API. |
 | `server/auth.js` | Cookies `HttpOnly` + `SameSite=Lax` + CSRF (`apipulse_csrf` / `X-CSRF-Token`), compatibilidad Bearer, sesiones revocables (`user_sessions`, `token_version`), rate-limit login y política de contraseñas. |
-| `server/monitor.js` | Motor HTTP seguro, política de métodos de escritura, semáforo global + cola acotada, jitter inicial, state machine transaccional de incidentes, `recovery_threshold`, cola `notification_outbox` con reintentos, consolidación en `check_rollups`, salud del scheduler y cierre acotado. |
+| `server/monitor.js` | Motor HTTP seguro, política de métodos de escritura, semáforo global + cola acotada, jitter inicial, state machine transaccional de incidentes, `recovery_threshold`, cola `notification_outbox` con reintentos, consolidación en `check_rollups`, timings/TLS, anomalías locales, emisión SSE, salud del scheduler y cierre acotado. |
+| `server/events.js` | Bus de eventos versionado en memoria con buffer circular (`200`) y resincronización por `Last-Event-ID` para SSE. |
+| `server/anomaly.js` | Detector local de anomalías de latencia basado en mediana y MAD (excluye caídas y demo), racha mínima anti-picos y resolución automática. |
+| `server/audit.js` | Registro `audit_logs` append-only con sanitización recursiva de secretos. |
+| `server/maintenance.js` | Ventanas de mantenimiento (`mute_alerts` vs `suspend_checks`) y cálculo exacto de solapamiento excluido de SLO. |
+| `server/notifications.js` | Canales multicanal (`email`/`webhook` con SSRF y cifrado) y políticas de enrutamiento por severidad/alcance/horario. |
 | `server/mailer.js` | Plantillas HTML/texto (`down`, `partial_recovery`, `recovery`, `test`), descifrado en memoria de `smtp_pass`, sanitización de URLs/errores/snippets y registro en `email_logs`. |
 | `server/stats.js` | KPIs, series temporales, percentiles (`avg`, `min`, `max`, `p95`, `p99`), MTTR, SLA, validación estricta de rangos, filtrado `is_public`, ocultamiento de URLs privadas y CSV BOM con neutralización de fórmulas. |
 | `server/routes/public.js` | `GET /api/public/overview`, `GET /api/stats`, `GET /api/stats/export.csv` (con `attachOptionalUser`). |
@@ -43,7 +48,12 @@ Documento de referencia con la arquitectura, lógica de monitoreo, modelo de dat
 | `client/src/api.js` | Cliente `fetch` con `credentials: 'same-origin'`, envío automático de `X-CSRF-Token` y limpieza de `apipulse_token` legado en `localStorage`. |
 | `client/src/App.jsx` | Navegación superior minimalista (sin barra lateral), manejo de sesión vía `/api/auth/me` y diálogo obligatorio `ForcePasswordChangeModal` cuando `must_change_password` es verdadero. |
 | `client/src/components/LoginModal.jsx` | Login limpio sin credenciales por defecto ni hints inseguros; manejo claro de `429`. |
-| `client/src/components/StatusDashboard.jsx` | Panel de estado con aviso de `schedulerStale`, etiqueta `Demo`, recuperación parcial y barra de 30 latidos accesible. |
+| `client/src/components/StatusDashboard.jsx` | Panel de estado con aviso de `schedulerStale`, `Sin datos recientes`, Modo NOC pantalla completa/alto contraste, reloj + zona horaria, SSE live refresh (fallback 15 s), filtros extendidos, etiqueta `Demo`, recuperación parcial y barra de 30 latidos accesible. |
+| `client/src/components/ApiInspector.jsx` | Inspector técnico por API: waterfall solo con fases realmente medidas, certificado TLS, SLO/presupuesto de error, anomalía activa e historial paginado con filtros. |
+| `client/src/components/LiveMonitor.jsx` | Flujo en vivo vía SSE (`/api/admin/events`), pausa visual, filtros, búsqueda, deduplicación por ID e indicador de conexión real. |
+| `client/src/components/IncidentsCenter.jsx` | Centro operativo de incidentes con ack, asignación, causa, notas, cierre manual auditado y línea cronológica. |
+| `client/src/components/MaintenanceManager.jsx` | Gestión de ventanas de mantenimiento (`mute_alerts` / `suspend_checks`, exclusión de SLO y cancelación). |
+| `client/src/components/AdminOpsPanels.jsx` | Sub-paneles de Configuración: Canales y Reglas, Usuarios y Roles (RBAC) y Auditoría. |
 | `client/src/components/StatsReports.jsx` | Reportes con carga diferida, gráficas Recharts, SLA, CSV BOM e impresión/PDF. |
 | `client/src/components/AdminApis.jsx` | CRUD con secretos enmascarados (conservar/reemplazar/borrar), «Probar solicitud», aviso y autorización de métodos de escritura, `is_public`, `recovery_threshold`, archivado/restauración y eliminación confirmada por nombre. |
 | `client/src/components/AdminAlertsSmtp.jsx` | Configuración SMTP, retención, concurrencia, `ssrf_allowlist`, privacidad pública, snippets, salud del motor, botón de respaldo SQLite, cola Outbox con reintento, historial de correos y cambio de contraseña. |
@@ -80,6 +90,8 @@ Documento de referencia con la arquitectura, lógica de monitoreo, modelo de dat
   - `POST /api/admin/apis/test` (rate-limit `30/min`), `POST /api/admin/apis/:id/check` (rate-limit `30/min`)
   - `GET/PUT /api/admin/settings`, `POST /api/admin/settings/test-email` (rate-limit `5/5min`), `GET /api/admin/emails` (`limit`, `offset`)
   - `GET /api/admin/health`, `GET /api/admin/outbox`, `POST /api/admin/outbox/:id/retry`, `POST /api/admin/backup`
+  - **Fase 2:** `GET /api/admin/apis/:id`, `GET /api/admin/apis/:id/checks`, `GET /api/admin/apis/:id/diagnostics`, `GET /api/admin/anomalies`, `GET /api/admin/events` (SSE autenticado)
+  - **Fase 3 (RBAC por rol):** `GET/PATCH /api/admin/incidents`, `POST /api/admin/incidents/:id/notes`, `GET/POST/PATCH /api/admin/maintenance`, `GET/POST/PUT/DELETE /api/admin/channels`, `POST /api/admin/channels/:id/test`, `GET/POST/PATCH/DELETE /api/admin/alert-policies`, `GET/POST/PATCH /api/admin/users`, `POST /api/admin/users/:id/revoke-sessions`, `GET /api/admin/audit`
 
 ---
 
@@ -106,4 +118,4 @@ npm start          # Inicia Express + monitor
 2. **Nunca exponer secretos en claro** (`smtp_pass`, `auth_config`, headers sensibles, `password_hash`, `.secrets.key`) en respuestas REST, CSV, logs o UI.
 3. **Preservar `toPlain()`** para `BigInt` de `node:sqlite`.
 4. **Respetar `DESIGN.md`:** minimalista, sin barra lateral, `#fafbfc`, índigo para marca/foco/selección, colores de estado con texto.
-5. **Próxima fase:** Fase 2 — `P1-01` API Inspector, `P1-02` Live Monitoring SSE, `P1-03` SLOs extendidos, `P1-04` Detección de anomalías local y `P1-05` Modo NOC.
+5. **Próxima fase:** Fase 4 (opcional / Enterprise) — `P2-01` Mapa de dependencias, `P2-02` Synthetic Journeys, `P2-03` Monitoreo multipunto, `P2-04` Importador OpenAPI/Postman y `P2-05` Correlación de eventos.

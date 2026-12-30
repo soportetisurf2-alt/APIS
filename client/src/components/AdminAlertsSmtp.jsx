@@ -18,8 +18,10 @@ import {
 } from 'lucide-react';
 import { api } from '../api.js';
 import { formatDateTime } from './StatusBadge.jsx';
+import { AuditPanel, ChannelsPoliciesPanel, UsersPanel } from './AdminOpsPanels.jsx';
 
 export default function AdminAlertsSmtp() {
+  const [subTab, setSubTab] = useState('smtp');
   const [settings, setSettings] = useState(null);
   const [smtpPassInput, setSmtpPassInput] = useState('');
   const [clearPass, setClearPass] = useState(false);
@@ -218,6 +220,33 @@ export default function AdminAlertsSmtp() {
 
   return (
     <div className="space-y-6">
+      <div className="flex flex-wrap gap-1.5 border-b border-slate-200 pb-3">
+        {[
+          { id: 'smtp', label: 'Correo y Políticas' },
+          { id: 'channels', label: 'Canales y Reglas' },
+          { id: 'users', label: 'Usuarios y Roles' },
+          { id: 'audit', label: 'Auditoría' },
+        ].map((t) => (
+          <button
+            key={t.id}
+            type="button"
+            aria-current={subTab === t.id ? 'true' : undefined}
+            onClick={() => setSubTab(t.id)}
+            className={`rounded-lg px-3.5 py-2 text-xs font-semibold transition ${
+              subTab === t.id ? 'bg-indigo-50 text-indigo-700' : 'text-slate-600 hover:bg-slate-100'
+            }`}
+          >
+            {t.label}
+          </button>
+        ))}
+      </div>
+
+      {subTab === 'channels' && <ChannelsPoliciesPanel />}
+      {subTab === 'users' && <UsersPanel />}
+      {subTab === 'audit' && <AuditPanel />}
+
+      {subTab === 'smtp' && (
+      <>
       {/* Configuración de Correo y Seguridad */}
       <form onSubmit={handleSaveSettings} className="rounded-2xl border border-slate-200 bg-white p-6 shadow-xs">
         <div className="flex flex-col gap-3 border-b border-slate-100 pb-4 sm:flex-row sm:items-center sm:justify-between">
@@ -561,6 +590,88 @@ export default function AdminAlertsSmtp() {
               />
               Guardar fragmentos sanitizados de respuesta en checks
             </label>
+          </div>
+        </div>
+
+        {/* Detección de anomalías local */}
+        <div className="mt-5 space-y-4 border-t border-slate-100 pt-5">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wide text-slate-600">
+              <Activity className="h-4 w-4 text-indigo-600" />
+              Detección local de anomalías (Mediana + MAD)
+            </div>
+            <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-semibold text-slate-700">
+              <input
+                type="checkbox"
+                checked={settings.anomaly_enabled !== false}
+                onChange={(e) => setSettings({ ...settings, anomaly_enabled: e.target.checked })}
+                className="rounded border-slate-300 text-indigo-600"
+              />
+              Activar detector
+            </label>
+          </div>
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
+            <div>
+              <label htmlFor="anom-win" className="mb-1 block text-xs font-semibold text-slate-700">Ventana (h)</label>
+              <input
+                id="anom-win"
+                type="number"
+                min={1}
+                max={168}
+                value={settings.anomaly_window_hours ?? 24}
+                onChange={(e) => setSettings({ ...settings, anomaly_window_hours: e.target.value })}
+                className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs"
+              />
+            </div>
+            <div>
+              <label htmlFor="anom-min" className="mb-1 block text-xs font-semibold text-slate-700">Mín. muestras</label>
+              <input
+                id="anom-min"
+                type="number"
+                min={5}
+                max={500}
+                value={settings.anomaly_min_samples ?? 15}
+                onChange={(e) => setSettings({ ...settings, anomaly_min_samples: e.target.value })}
+                className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs"
+              />
+            </div>
+            <div>
+              <label htmlFor="anom-z" className="mb-1 block text-xs font-semibold text-slate-700">Sensibilidad (σ)</label>
+              <input
+                id="anom-z"
+                type="number"
+                step="0.5"
+                min={1.5}
+                max={10}
+                value={settings.anomaly_z_threshold ?? 3.5}
+                onChange={(e) => setSettings({ ...settings, anomaly_z_threshold: e.target.value })}
+                className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs"
+              />
+            </div>
+            <div>
+              <label htmlFor="anom-delta" className="mb-1 block text-xs font-semibold text-slate-700">Delta mín. (ms)</label>
+              <input
+                id="anom-delta"
+                type="number"
+                min={10}
+                max={10000}
+                value={settings.anomaly_min_delta_ms ?? 150}
+                onChange={(e) => setSettings({ ...settings, anomaly_min_delta_ms: e.target.value })}
+                className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs"
+              />
+            </div>
+            <div>
+              <label htmlFor="anom-streak" className="mb-1 block text-xs font-semibold text-slate-700">Racha consec.</label>
+              <input
+                id="anom-streak"
+                type="number"
+                min={1}
+                max={10}
+                value={settings.anomaly_consecutive_required ?? 3}
+                onChange={(e) => setSettings({ ...settings, anomaly_consecutive_required: e.target.value })}
+                className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs"
+              />
+            </div>
           </div>
         </div>
 
@@ -913,6 +1024,8 @@ export default function AdminAlertsSmtp() {
           </p>
         )}
       </form>
+      </>
+      )}
 
       {/* Modal Vista Previa Correo */}
       {previewEmail && (

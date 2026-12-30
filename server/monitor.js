@@ -1,4 +1,4 @@
-import { getDb, getServerPort, getSetting, toPlain, withTransaction } from './db.js';
+import { getDb, getServerPort, getSetting, getSettings, toPlain, withTransaction } from './db.js';
 import {
   collectApiSecrets,
   decryptAuthConfig,
@@ -9,6 +9,10 @@ import {
 } from './crypto.js';
 import { executeSafeHttpRequest, SsrfPolicyError } from './ssrf.js';
 import { sendAlertEmail } from './mailer.js';
+import { evaluateLatencyAnomaly } from './anomaly.js';
+import { publishEvent } from './events.js';
+import { getActiveMaintenanceForApi, refreshMaintenanceStatuses } from './maintenance.js';
+import { deliverWebhookChannel, resolveMatchingAlertPolicies } from './notifications.js';
 
 const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 const MAX_QUEUE_SIZE = 200;
@@ -290,6 +294,22 @@ export async function executeHttpCheck(apiConfig, options = {}) {
       : '';
 
     const statusOk = evaluateExpectedStatus(res.statusCode, apiConfig.expected_status_codes);
+    const timingsJson = res.timings ? JSON.stringify(res.timings) : '';
+    const tlsJson = res.tls ? JSON.stringify(res.tls) : '';
+    const baseMeta = {
+      response_snippet: snippet,
+      response_bytes: res.responseBytes,
+      http_version: res.httpVersion || '',
+      timings: res.timings || null,
+      timings_json: timingsJson,
+      tls: res.tls || null,
+      tls_json: tlsJson,
+      checked_at: finishedIso,
+      started_at: startedIso,
+      finished_at: finishedIso,
+      redirect_count: res.redirectCount,
+    };
+
     if (!statusOk) {
       return {
         status: 'down',
@@ -297,12 +317,7 @@ export async function executeHttpCheck(apiConfig, options = {}) {
         response_time_ms: responseTimeMs,
         error_message: `Código HTTP ${res.statusCode} no coincide con lo esperado (${apiConfig.expected_status_codes || '2xx'}).`,
         error_category: 'http_status',
-        response_snippet: snippet,
-        response_bytes: res.responseBytes,
-        checked_at: finishedIso,
-        started_at: startedIso,
-        finished_at: finishedIso,
-        redirect_count: res.redirectCount,
+        ...baseMeta,
       };
     }
 
@@ -314,12 +329,7 @@ export async function executeHttpCheck(apiConfig, options = {}) {
         response_time_ms: responseTimeMs,
         error_message: redactSecretsInText(bodyEval.error, knownSecrets),
         error_category: 'content',
-        response_snippet: snippet,
-        response_bytes: res.responseBytes,
-        checked_at: finishedIso,
-        started_at: startedIso,
-        finished_at: finishedIso,
-        redirect_count: res.redirectCount,
+        ...baseMeta,
       };
     }
 
@@ -330,12 +340,7 @@ export async function executeHttpCheck(apiConfig, options = {}) {
         response_time_ms: responseTimeMs,
         error_message: `Latencia elevada (${responseTimeMs} ms > ${degradedThresholdMs} ms).`,
         error_category: 'none',
-        response_snippet: snippet,
-        response_bytes: res.responseBytes,
-        checked_at: finishedIso,
-        started_at: startedIso,
-        finished_at: finishedIso,
-        redirect_count: res.redirectCount,
+        ...baseMeta,
       };
     }
 
@@ -345,12 +350,7 @@ export async function executeHttpCheck(apiConfig, options = {}) {
       response_time_ms: responseTimeMs,
       error_message: '',
       error_category: 'none',
-      response_snippet: snippet,
-      response_bytes: res.responseBytes,
-      checked_at: finishedIso,
-      started_at: startedIso,
-      finished_at: finishedIso,
-      redirect_count: res.redirectCount,
+      ...baseMeta,
     };
   } catch (err) {
     const finishedIso = new Date().toISOString();
@@ -360,6 +360,7 @@ export async function executeHttpCheck(apiConfig, options = {}) {
       category = 'policy';
     }
     const safeMsg = redactSecretsInText(err?.message || 'Error de conexión', knownSecrets);
+    const tlsObj = err?.tlsInfo ? { ...err.tlsInfo, error: redactSecretsInText(err.tlsInfo.error || '', knownSecrets) } : null;
 
     if (category === 'policy') {
       console.warn(`[Monitor SSRF] Rechazo de política para "${apiConfig.name || 'prueba'}": ${safeMsg}`);
@@ -373,6 +374,11 @@ export async function executeHttpCheck(apiConfig, options = {}) {
       error_category: category,
       response_snippet: '',
       response_bytes: 0,
+      http_version: '',
+      timings: null,
+      timings_json: '',
+      tls: tlsObj,
+      tls_json: tlsObj ? JSON.stringify(tlsObj) : '',
       checked_at: finishedIso,
       started_at: startedIso,
       finished_at: finishedIso,
@@ -381,13 +387,14 @@ export async function executeHttpCheck(apiConfig, options = {}) {
   }
 }
 
-function enqueueOutbox(tx, { dedupeKey, apiId, incidentId, eventType, payload, nextAttemptAtIso }) {
+function enqueueOutbox(tx, { dedupeKey, apiId, incidentId, eventType, payload, nextAttemptAtIso, channelId = null, channelType = 'email' }) {
   const nowIso = new Date().toISOString();
   tx.prepare(`
     INSERT OR IGNORE INTO notification_outbox (
       dedupe_key, api_id, incident_id, event_type, payload_json, status,
-      attempts, max_attempts, next_attempt_at, last_error, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, 'pending', 0, 5, ?, '', ?, ?)
+      attempts, max_attempts, next_attempt_at, last_error, channel_id, channel_type,
+      created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, 'pending', 0, 5, ?, '', ?, ?, ?, ?)
   `).run(
     dedupeKey,
     apiId,
@@ -395,9 +402,73 @@ function enqueueOutbox(tx, { dedupeKey, apiId, incidentId, eventType, payload, n
     eventType,
     JSON.stringify(payload || {}),
     nextAttemptAtIso || nowIso,
+    channelId,
+    channelType,
     nowIso,
     nowIso
   );
+}
+
+function recordIncidentEvent(tx, { incidentId, eventType, actorType = 'system', actorUserId = null, actorName = 'Sistema', message, metadata = {}, createdAt }) {
+  tx.prepare(`
+    INSERT INTO incident_events (incident_id, event_type, actor_type, actor_user_id, actor_name, message, metadata_json, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    incidentId,
+    eventType,
+    actorType,
+    actorUserId,
+    actorName,
+    message || '',
+    JSON.stringify(metadata || {}),
+    createdAt || new Date().toISOString()
+  );
+}
+
+function mapCriticalityToSeverity(criticality) {
+  const c = String(criticality || 'medium').toLowerCase();
+  if (c === 'critical') return 'critical';
+  if (c === 'high') return 'major';
+  return 'minor';
+}
+
+function enqueueIncidentNotifications(tx, { api, incident, eventType, check, nextAttemptAtIso }) {
+  // Canal SMTP global por defecto
+  const defaultKey = `${eventType}:incident:${incident.id}`;
+  enqueueOutbox(tx, {
+    dedupeKey: defaultKey,
+    apiId: api.id,
+    incidentId: incident.id,
+    eventType,
+    payload: { check },
+    nextAttemptAtIso,
+    channelId: null,
+    channelType: 'email',
+  });
+  const keys = [defaultKey];
+
+  // Políticas multicanal adicionales (email custom / webhook)
+  const policies = resolveMatchingAlertPolicies(tx, {
+    api,
+    eventType,
+    severity: incident.severity || mapCriticalityToSeverity(api.criticality),
+    nowDate: new Date(check.checked_at || Date.now()),
+  });
+  for (const pol of policies) {
+    const chKey = `${eventType}:incident:${incident.id}:ch:${pol.channel_id}`;
+    enqueueOutbox(tx, {
+      dedupeKey: chKey,
+      apiId: api.id,
+      incidentId: incident.id,
+      eventType,
+      payload: { check, policyId: pol.id },
+      nextAttemptAtIso,
+      channelId: pol.channel_id,
+      channelType: pol.channel_type || 'webhook',
+    });
+    keys.push(chKey);
+  }
+  return keys;
 }
 
 export async function runApiCheck(apiId, options = {}) {
@@ -440,6 +511,8 @@ export async function runApiCheck(apiId, options = {}) {
 
     let incidentEvent = null;
     let affectedIncident = null;
+    let previousStatus = api.current_status;
+    let anomalyResult = null;
     let queuedOutboxKeys = [];
 
     const updatedApi = withTransaction((tx) => {
@@ -447,14 +520,16 @@ export async function runApiCheck(apiId, options = {}) {
       const freshRow = tx.prepare('SELECT * FROM apis WHERE id = ?').get(id);
       if (!freshRow) return null;
       const freshApi = toPlain(freshRow);
+      previousStatus = freshApi.current_status;
+      const activeMaint = getActiveMaintenanceForApi(tx, freshApi, check.checked_at);
 
       const insertRes = tx
         .prepare(`
           INSERT INTO checks (
             api_id, status, status_code, response_time_ms, error_message, response_snippet,
             origin, scheduled_at, started_at, finished_at, error_category, response_bytes,
-            is_demo, checked_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            is_demo, in_maintenance, timings_json, tls_json, http_version, redirect_count, checked_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `)
         .run(
           id,
@@ -470,9 +545,19 @@ export async function runApiCheck(apiId, options = {}) {
           check.error_category || 'none',
           check.response_bytes ?? 0,
           freshApi.is_demo ? 1 : 0,
+          activeMaint ? 1 : 0,
+          check.timings_json || '',
+          check.tls_json || '',
+          check.http_version || '',
+          Number(check.redirect_count || 0),
           check.checked_at
         );
       check.id = Number(insertRes.lastInsertRowid);
+      check.in_maintenance = Boolean(activeMaint);
+
+      if (check.tls_json) {
+        tx.prepare('UPDATE apis SET last_tls_json = ? WHERE id = ?').run(check.tls_json, id);
+      }
 
       const failureThreshold = Math.max(1, Number(freshApi.failure_threshold) || 1);
       const recoveryThreshold = Math.max(1, Number(freshApi.recovery_threshold) || 1);
@@ -510,16 +595,18 @@ export async function runApiCheck(apiId, options = {}) {
             .get(id);
 
           let incident;
+          const incSeverity = mapCriticalityToSeverity(freshApi.criticality);
           if (!openRow) {
             const incRes = tx
               .prepare(`
                 INSERT INTO incidents (
-                  api_id, incident_type, status, started_at, first_failure_at, confirmed_at,
+                  api_id, incident_type, severity, status, started_at, first_failure_at, confirmed_at,
                   failure_reason, last_status_code, alert_sent, recovery_sent
-                ) VALUES (?, 'outage', 'open', ?, ?, ?, ?, ?, 0, 0)
+                ) VALUES (?, 'outage', ?, 'open', ?, ?, ?, ?, ?, 0, 0)
               `)
               .run(
                 id,
+                incSeverity,
                 check.checked_at,
                 firstFailureAt,
                 check.checked_at,
@@ -530,6 +617,7 @@ export async function runApiCheck(apiId, options = {}) {
               id: Number(incRes.lastInsertRowid),
               api_id: id,
               incident_type: 'outage',
+              severity: incSeverity,
               status: 'open',
               started_at: check.checked_at,
               first_failure_at: firstFailureAt,
@@ -539,6 +627,15 @@ export async function runApiCheck(apiId, options = {}) {
               alert_sent: 0,
               recovery_sent: 0,
             };
+            recordIncidentEvent(tx, {
+              incidentId: incident.id,
+              eventType: 'opened',
+              message: activeMaint
+                ? `Incidente abierto durante ventana de mantenimiento "${activeMaint.title}" (alertas silenciadas).`
+                : `Incidente confirmado tras ${newConsecutiveFailures} fallo(s): ${check.error_message}`,
+              metadata: { statusCode: check.status_code, errorCategory: check.error_category, inMaintenance: Boolean(activeMaint) },
+              createdAt: check.checked_at,
+            });
             incidentEvent = 'opened';
           } else {
             incident = toPlain(openRow);
@@ -552,7 +649,7 @@ export async function runApiCheck(apiId, options = {}) {
           }
           affectedIncident = incident;
 
-          if (!incident.alert_sent) {
+          if (!incident.alert_sent && !activeMaint) {
             const cooldownRow = tx.prepare("SELECT value FROM settings WHERE key = 'alert_cooldown_minutes'").get();
             const cooldownMin = Math.max(0, Number(cooldownRow?.value ?? 15) || 0);
             const lastAlertRow = tx
@@ -571,16 +668,14 @@ export async function runApiCheck(apiId, options = {}) {
               }
             }
 
-            const dedupeKey = `down:incident:${incident.id}`;
-            enqueueOutbox(tx, {
-              dedupeKey,
-              apiId: id,
-              incidentId: incident.id,
+            const newKeys = enqueueIncidentNotifications(tx, {
+              api: freshApi,
+              incident,
               eventType: 'down',
-              payload: { check },
+              check,
               nextAttemptAtIso,
             });
-            queuedOutboxKeys.push(dedupeKey);
+            queuedOutboxKeys.push(...newKeys);
           }
         }
       } else {
@@ -638,6 +733,16 @@ export async function runApiCheck(apiId, options = {}) {
           affectedIncident = incident;
           incidentEvent = isPartial ? 'partial_resolved' : 'resolved';
 
+          recordIncidentEvent(tx, {
+            incidentId: incident.id,
+            eventType: isPartial ? 'partial_resolved_auto' : 'resolved_auto',
+            message: isPartial
+              ? `Recuperación parcial automática tras ${newConsecutiveSuccesses} respuesta(s) válida(s) con latencia elevada (${check.response_time_ms} ms).`
+              : `Recuperación total automática confirmada tras ${newConsecutiveSuccesses} respuesta(s) normal(es) (${durationSeconds}s).`,
+            metadata: { statusCode: check.status_code, responseTimeMs: check.response_time_ms, durationSeconds },
+            createdAt: check.checked_at,
+          });
+
           // Cancelar alerta 'down' pendiente si nunca se envió
           if (!incident.alert_sent) {
             tx.prepare(`
@@ -645,21 +750,19 @@ export async function runApiCheck(apiId, options = {}) {
               SET status = 'cancelled', updated_at = ?
               WHERE incident_id = ? AND event_type = 'down' AND status IN ('pending', 'failed')
             `).run(check.checked_at, incident.id);
-          } else {
+          } else if (!activeMaint) {
             const notifyRow = tx.prepare("SELECT value FROM settings WHERE key = 'notify_on_recovery'").get();
             const notifyRecovery = (notifyRow?.value ?? 'true') === 'true';
             if (notifyRecovery) {
               const eventType = isPartial ? 'partial_recovery' : 'recovery';
-              const dedupeKey = `${eventType}:incident:${incident.id}`;
-              enqueueOutbox(tx, {
-                dedupeKey,
-                apiId: id,
-                incidentId: incident.id,
+              const recKeys = enqueueIncidentNotifications(tx, {
+                api: freshApi,
+                incident,
                 eventType,
-                payload: { check },
+                check,
                 nextAttemptAtIso: check.checked_at,
               });
-              queuedOutboxKeys.push(dedupeKey);
+              queuedOutboxKeys.push(...recKeys);
             }
           }
         }
@@ -669,6 +772,85 @@ export async function runApiCheck(apiId, options = {}) {
     });
 
     if (!updatedApi) return null;
+
+    // Evaluar anomalías estadísticas locales (mediana + MAD) sin proveedor externo
+    try {
+      anomalyResult = evaluateLatencyAnomaly({
+        db: getDb(),
+        api: updatedApi,
+        check,
+        settings: getSettings(),
+        includeDemo: Boolean(options.includeDemoAnomalies),
+      });
+    } catch (err) {
+      lastLoopError = `Error evaluando anomalías: ${err.message}`;
+    }
+
+    // Emitir eventos SSE versionados (sanitizados, sin secretos)
+    publishEvent('check.completed', {
+      apiId: id,
+      apiName: updatedApi.name,
+      groupName: updatedApi.group_name,
+      environment: updatedApi.environment,
+      criticality: updatedApi.criticality,
+      status: check.status,
+      statusCode: check.status_code,
+      responseTimeMs: check.response_time_ms,
+      errorCategory: check.error_category || 'none',
+      errorMessage: check.error_message ? redactSecretsInText(check.error_message) : '',
+      origin,
+      checkedAt: check.checked_at,
+      checkId: check.id,
+    });
+
+    if (previousStatus !== updatedApi.current_status) {
+      publishEvent('monitor.status_changed', {
+        apiId: id,
+        apiName: updatedApi.name,
+        previousStatus,
+        currentStatus: updatedApi.current_status,
+        checkedAt: check.checked_at,
+      });
+    }
+
+    if (incidentEvent === 'opened' && affectedIncident) {
+      publishEvent('incident.opened', {
+        incidentId: affectedIncident.id,
+        apiId: id,
+        apiName: updatedApi.name,
+        failureReason: affectedIncident.failure_reason,
+        startedAt: affectedIncident.started_at,
+      });
+    } else if ((incidentEvent === 'resolved' || incidentEvent === 'partial_resolved') && affectedIncident) {
+      publishEvent('incident.resolved', {
+        incidentId: affectedIncident.id,
+        apiId: id,
+        apiName: updatedApi.name,
+        resolutionType: affectedIncident.resolution_type,
+        durationSeconds: affectedIncident.duration_seconds,
+        resolvedAt: affectedIncident.resolved_at,
+      });
+    }
+
+    if (anomalyResult?.event === 'detected' && anomalyResult.anomaly) {
+      publishEvent('anomaly.detected', {
+        anomalyId: anomalyResult.anomaly.id,
+        apiId: id,
+        apiName: updatedApi.name,
+        severity: anomalyResult.anomaly.severity,
+        observedMs: anomalyResult.anomaly.observed_ms,
+        baselineMedianMs: anomalyResult.anomaly.baseline_median_ms,
+        deviationScore: anomalyResult.anomaly.deviation_score,
+        explanation: anomalyResult.anomaly.rule_explanation,
+      });
+    } else if (anomalyResult?.event === 'resolved' && anomalyResult.anomaly) {
+      publishEvent('anomaly.resolved', {
+        anomalyId: anomalyResult.anomaly.id,
+        apiId: id,
+        apiName: updatedApi.name,
+        resolvedAt: anomalyResult.anomaly.resolved_at,
+      });
+    }
 
     let alertResult = null;
     if (origin === 'manual') {
@@ -682,7 +864,7 @@ export async function runApiCheck(apiId, options = {}) {
       });
     }
 
-    return { check, api: updatedApi, incident: affectedIncident, incidentEvent, alertResult };
+    return { check, api: updatedApi, incident: affectedIncident, incidentEvent, alertResult, anomalyResult };
   } finally {
     if (slotAcquired) releaseSlot();
     inFlight.delete(id);
@@ -746,12 +928,47 @@ export async function processOutboxOnce({ limit = 20 } = {}) {
       }
 
       const attemptNum = Number(item.attempts || 0) + 1;
-      const sendRes = await sendAlertEmail({
-        eventType: item.event_type,
-        api,
-        incident,
-        check: payload.check || null,
-      });
+      const globalSmtpMode = getSetting('smtp_mode', 'test');
+      let sendRes;
+
+      if (item.channel_type === 'webhook' && item.channel_id) {
+        const chRow = db.prepare('SELECT * FROM notification_channels WHERE id = ?').get(item.channel_id);
+        if (!chRow || !chRow.enabled) {
+          db.prepare("UPDATE notification_outbox SET status = 'cancelled', last_error = 'Canal deshabilitado o eliminado', updated_at = ? WHERE id = ?").run(
+            new Date().toISOString(),
+            item.id
+          );
+          continue;
+        }
+        sendRes = await deliverWebhookChannel({
+          channel: toPlain(chRow),
+          eventType: item.event_type,
+          api,
+          incident,
+          check: payload.check || null,
+          globalTestMode: globalSmtpMode === 'test',
+        });
+      } else {
+        let recipientsOverride = '';
+        if (item.channel_id) {
+          const chRow = db.prepare('SELECT * FROM notification_channels WHERE id = ?').get(item.channel_id);
+          if (chRow && chRow.enabled) {
+            try {
+              const chCfg = JSON.parse(chRow.config_json || '{}');
+              recipientsOverride = chCfg.recipients || '';
+            } catch {
+              recipientsOverride = '';
+            }
+          }
+        }
+        sendRes = await sendAlertEmail({
+          eventType: item.event_type,
+          api,
+          incident,
+          check: payload.check || null,
+          recipientsOverride,
+        });
+      }
 
       const finishedIso = new Date().toISOString();
       if (sendRes.ok) {
@@ -809,6 +1026,16 @@ export async function processOutboxOnce({ limit = 20 } = {}) {
         status: sendRes.status,
         error: sendRes.error || null,
         logId: sendRes.logId ?? null,
+      });
+
+      publishEvent('alert.updated', {
+        outboxId: item.id,
+        apiId: item.api_id,
+        apiName: api.name,
+        incidentId: item.incident_id,
+        eventType: item.event_type,
+        status: sendRes.ok ? (sendRes.status === 'simulated' ? 'simulated' : 'sent') : 'failed',
+        attempt: attemptNum,
       });
     }
 
@@ -985,11 +1212,14 @@ async function tick({ isInitialBoot = false } = {}) {
   if (draining) return;
   lastTickAt = new Date().toISOString();
   pruneAndConsolidateChecks();
+  publishEvent('scheduler.health', getMonitorHealth());
 
   let rows;
   try {
-    rows = getDb()
-      .prepare('SELECT id, interval_seconds, last_checked_at, method, allow_write_method FROM apis WHERE enabled = 1 AND archived_at IS NULL')
+    const db = getDb();
+    refreshMaintenanceStatuses(db);
+    rows = db
+      .prepare('SELECT id, group_name, interval_seconds, last_checked_at, method, allow_write_method FROM apis WHERE enabled = 1 AND archived_at IS NULL')
       .all()
       .map(toPlain);
   } catch (err) {
@@ -998,16 +1228,21 @@ async function tick({ isInitialBoot = false } = {}) {
   }
 
   const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
   const dueApis = [];
   for (const row of rows) {
     const apiId = Number(row.id);
     if (inFlight.has(apiId)) continue;
     if (isWriteMethod(row.method) && !row.allow_write_method) continue;
 
+    // Respetar ventanas de mantenimiento con modo suspend_checks
+    const activeMaint = getActiveMaintenanceForApi(getDb(), row, nowIso);
+    if (activeMaint && activeMaint.mode === 'suspend_checks') continue;
+
     const intervalMs = Math.max(10, Number(row.interval_seconds) || 60) * 1000;
     const lastMs = row.last_checked_at ? new Date(row.last_checked_at).getTime() : 0;
     if (!lastMs || nowMs - lastMs >= intervalMs) {
-      dueApis.push({ apiId, intervalMs, scheduledAt: new Date(nowMs).toISOString() });
+      dueApis.push({ apiId, intervalMs, scheduledAt: nowIso });
     }
   }
 
